@@ -21,14 +21,17 @@ var ErrInUse = errors.New("in use")
 // Policy is what the daemon enforces on every environment, whatever the request
 // asks for. ExecTimeout is both the default and the ceiling for one command,
 // and Limits fills what a create request leaves out.
+// MaxCommands bounds how many commands run at once across every environment.
 type Policy struct {
 	ExecTimeout time.Duration
+	MaxCommands int
 	Limits      runner.Limits
 }
 
 func DefaultPolicy() Policy {
 	return Policy{
 		ExecTimeout: 5 * time.Minute,
+		MaxCommands: 128,
 		Limits: runner.Limits{
 			MemoryBytes: 2 << 30,
 			CPUShares:   1024,
@@ -43,6 +46,9 @@ type Manager struct {
 	fs     layerfs.FS
 	run    runner.Runner
 	policy Policy
+	// slots bounds the commands running at once, so the host does not carry one
+	// process tree per environment at the same time.
+	slots  chan struct{}
 	mu     sync.Mutex
 	open   map[string]int
 	guards map[string]*guard
@@ -69,10 +75,14 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*
 			return nil, err
 		}
 	}
-	return &Manager{
+	m := &Manager{
 		root: abs, fs: fs, run: run, policy: policy,
 		open: map[string]int{}, guards: map[string]*guard{},
-	}, nil
+	}
+	if policy.MaxCommands > 0 {
+		m.slots = make(chan struct{}, policy.MaxCommands)
+	}
+	return m, nil
 }
 
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
@@ -201,6 +211,14 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 		return runner.Result{}, err
 	}
 	defer done()
+	if m.slots != nil {
+		select {
+		case m.slots <- struct{}{}:
+			defer func() { <-m.slots }()
+		case <-ctx.Done():
+			return runner.Result{}, ctx.Err()
+		}
+	}
 	e, err := m.Get(id)
 	if err != nil {
 		return runner.Result{}, err

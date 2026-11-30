@@ -76,6 +76,28 @@ func TestDestroyInterruptsARunningExec(t *testing.T) {
 	}
 }
 
+// The daemon runs a bounded number of commands at once: past the bound a
+// command queues instead of adding another process tree to the host.
+func TestCommandsBeyondTheBoundQueue(t *testing.T) {
+	run := newBlockingRunner()
+	m, _ := newManagerWithPolicy(t, run, env.Policy{MaxCommands: 1, ExecTimeout: time.Minute})
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}}, 0)
+	<-run.started
+
+	if _, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}}, 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the queued command to time out", err)
+	}
+	if len(run.started) != 0 {
+		t.Fatal("the queued command reached the runner")
+	}
+	close(run.release)
+}
+
 // A command that outlives the policy's ceiling is stopped even when the request
 // asked for longer, so no request leaves one running forever.
 func TestThePolicyBoundsACommandTheRequestLeftUnbounded(t *testing.T) {
