@@ -18,10 +18,21 @@ import (
 
 var ErrInUse = errors.New("in use")
 
+// Policy is what the daemon enforces on every environment, whatever the request
+// asks for. ExecTimeout is both the default and the ceiling for one command.
+type Policy struct {
+	ExecTimeout time.Duration
+}
+
+func DefaultPolicy() Policy {
+	return Policy{ExecTimeout: 5 * time.Minute}
+}
+
 type Manager struct {
 	root   string
 	fs     layerfs.FS
 	run    runner.Runner
+	policy Policy
 	mu     sync.Mutex
 	open   map[string]int
 	guards map[string]*guard
@@ -31,11 +42,14 @@ type Manager struct {
 }
 
 type guard struct {
-	rw    sync.RWMutex
-	users int
+	rw       sync.RWMutex
+	users    int
+	closing  bool
+	commands map[int]context.CancelFunc
+	next     int
 }
 
-func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error) {
+func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*Manager, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -45,7 +59,10 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error)
 			return nil, err
 		}
 	}
-	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}, guards: map[string]*guard{}}, nil
+	return &Manager{
+		root: abs, fs: fs, run: run, policy: policy,
+		open: map[string]int{}, guards: map[string]*guard{},
+	}, nil
 }
 
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
@@ -152,7 +169,7 @@ func (m *Manager) List() ([]Environment, error) {
 }
 
 func (m *Manager) Destroy(id string) error {
-	defer m.exclusive(id)()
+	defer m.terminal(id)()
 	e, err := m.Get(id)
 	if err != nil {
 		return err
@@ -165,8 +182,15 @@ func (m *Manager) Destroy(id string) error {
 	return os.RemoveAll(m.envDir(id))
 }
 
-func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command) (runner.Result, error) {
+// Exec runs one command. timeout bounds it; zero asks for the policy's own, and
+// a longer one is clamped to it, so no request leaves a command unbounded.
+func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeout time.Duration) (runner.Result, error) {
 	defer m.shared(id)()
+	ctx, done, err := m.command(ctx, id, timeout)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	defer done()
 	e, err := m.Get(id)
 	if err != nil {
 		return runner.Result{}, err
@@ -374,11 +398,57 @@ func (m *Manager) useID(id string) (string, func(), error) {
 	return root, func() { release(); unguard() }, nil
 }
 
-// An operation that needs both takes the environment guard before m.refs.
-func (m *Manager) shared(id string) func()    { return m.acquire(id, false) }
-func (m *Manager) exclusive(id string) func() { return m.acquire(id, true) }
+// command registers one command under the environment's guard so that a destroy
+// can interrupt it, and refuses to start one in an environment being destroyed.
+// Registering under m.mu is what closes the window between the two.
+func (m *Manager) command(ctx context.Context, id string, timeout time.Duration) (context.Context, func(), error) {
+	if timeout <= 0 || (m.policy.ExecTimeout > 0 && timeout > m.policy.ExecTimeout) {
+		timeout = m.policy.ExecTimeout
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	if timeout > 0 {
+		cancelled, cancel = context.WithTimeout(ctx, timeout)
+	}
+	m.mu.Lock()
+	g := m.guards[id]
+	if g.closing {
+		m.mu.Unlock()
+		cancel()
+		return nil, nil, fmt.Errorf("%w: environment %s", ErrNotFound, id)
+	}
+	if g.commands == nil {
+		g.commands = map[int]context.CancelFunc{}
+	}
+	token := g.next
+	g.next++
+	g.commands[token] = cancel
+	m.mu.Unlock()
+	return cancelled, func() {
+		m.mu.Lock()
+		delete(g.commands, token)
+		m.mu.Unlock()
+		cancel()
+	}, nil
+}
 
-func (m *Manager) acquire(id string, write bool) func() {
+type access int
+
+const (
+	// accessShared admits the operations that run concurrently on one environment.
+	accessShared access = iota
+	// accessExclusive excludes those and waits for the ones already running.
+	accessExclusive
+	// accessTerminal excludes them and interrupts the ones already running, so a
+	// destroy does not wait for a command that never ends.
+	accessTerminal
+)
+
+// An operation that needs both takes the environment guard before m.refs.
+func (m *Manager) shared(id string) func()    { return m.acquire(id, accessShared) }
+func (m *Manager) exclusive(id string) func() { return m.acquire(id, accessExclusive) }
+func (m *Manager) terminal(id string) func()  { return m.acquire(id, accessTerminal) }
+
+func (m *Manager) acquire(id string, want access) func() {
 	m.mu.Lock()
 	g := m.guards[id]
 	if g == nil {
@@ -386,17 +456,27 @@ func (m *Manager) acquire(id string, write bool) func() {
 		m.guards[id] = g
 	}
 	g.users++
+	interrupt := []context.CancelFunc{}
+	if want == accessTerminal {
+		g.closing = true
+		for _, cancel := range g.commands {
+			interrupt = append(interrupt, cancel)
+		}
+	}
 	m.mu.Unlock()
-	if write {
-		g.rw.Lock()
-	} else {
+	for _, cancel := range interrupt {
+		cancel()
+	}
+	if want == accessShared {
 		g.rw.RLock()
+	} else {
+		g.rw.Lock()
 	}
 	return func() {
-		if write {
-			g.rw.Unlock()
-		} else {
+		if want == accessShared {
 			g.rw.RUnlock()
+		} else {
+			g.rw.Unlock()
 		}
 		m.mu.Lock()
 		if g.users--; g.users == 0 {

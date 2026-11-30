@@ -86,15 +86,9 @@ func Handler(m *env.Manager) http.Handler {
 			fail(w, fmt.Errorf("%w: argv is empty", env.ErrInvalid))
 			return
 		}
-		ctx := r.Context()
-		if body.TimeoutMs > 0 {
-			timed, cancel := context.WithTimeout(ctx, time.Duration(body.TimeoutMs)*time.Millisecond)
-			defer cancel()
-			ctx = timed
-		}
-		result, err := m.Exec(ctx, r.PathValue("id"), runner.Command{
+		result, err := m.Exec(r.Context(), r.PathValue("id"), runner.Command{
 			Argv: body.Argv, Cwd: body.Cwd, Env: body.Env, Stdin: []byte(body.Stdin),
-		})
+		}, time.Duration(body.TimeoutMs)*time.Millisecond)
 		if err != nil {
 			fail(w, err)
 			return

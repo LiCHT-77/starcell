@@ -42,7 +42,7 @@ func TestAnIdleEnvironmentHoldsNoMount(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "images", "base", "workspace"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m, err := env.NewManager(root, layerfs.Overlay{}, &recordingRunner{})
+	m, err := env.NewManager(root, layerfs.Overlay{}, &recordingRunner{}, env.DefaultPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestAnIdleEnvironmentHoldsNoMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoMount(t, root, "a file write")
-	if _, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"true"}}); err != nil {
+	if _, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"true"}}, 0); err != nil {
 		t.Fatal(err)
 	}
 	assertNoMount(t, root, "exec")

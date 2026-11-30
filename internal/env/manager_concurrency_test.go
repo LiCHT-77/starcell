@@ -12,8 +12,9 @@ import (
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
-// blockingRunner holds the process inside Run until the test releases it, so a
-// request can be made to arrive while another one is still running.
+// blockingRunner holds the process inside Run until the test releases it or the
+// command is cancelled, so a request can be made to arrive while another one is
+// still running.
 type blockingRunner struct {
 	started chan string
 	release chan struct{}
@@ -27,16 +28,22 @@ func (*blockingRunner) Name() string { return "blocking" }
 
 func (*blockingRunner) Isolation() runner.Isolation { return runner.Isolation{} }
 
-func (r *blockingRunner) Run(_ context.Context, spec runner.Spec, _ runner.Command) (runner.Result, error) {
+func (r *blockingRunner) Run(ctx context.Context, spec runner.Spec, _ runner.Command) (runner.Result, error) {
 	r.started <- spec.Root
-	<-r.release
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return runner.Result{}, ctx.Err()
+	}
 	if _, err := os.Stat(spec.Root); err != nil {
 		return runner.Result{}, err
 	}
 	return runner.Result{}, nil
 }
 
-func TestDestroyWaitsForARunningExec(t *testing.T) {
+// A runaway command must not keep its environment alive: destroy interrupts it
+// instead of waiting for it to end on its own.
+func TestDestroyInterruptsARunningExec(t *testing.T) {
 	run := newBlockingRunner()
 	m, root := newManagerWith(t, run)
 	e, err := m.Create("base", runner.Limits{})
@@ -46,7 +53,7 @@ func TestDestroyWaitsForARunningExec(t *testing.T) {
 
 	execErr := make(chan error, 1)
 	go func() {
-		_, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}})
+		_, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}}, 0)
 		execErr <- err
 	}()
 	<-run.started
@@ -55,19 +62,40 @@ func TestDestroyWaitsForARunningExec(t *testing.T) {
 	go func() { destroyed <- m.Destroy(e.ID) }()
 	select {
 	case err := <-destroyed:
-		t.Fatalf("destroy finished under a running exec: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("destroy waited for a command that never ends")
 	}
-
-	close(run.release)
-	if err := <-execErr; err != nil {
-		t.Fatalf("exec lost its root: %v", err)
-	}
-	if err := <-destroyed; err != nil {
-		t.Fatal(err)
+	if err := <-execErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("exec err = %v, want the command cancelled", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "environments", e.ID)); !os.IsNotExist(err) {
 		t.Fatalf("environment directory left behind after destroy: %v", err)
+	}
+}
+
+// A command that outlives the policy's ceiling is stopped even when the request
+// asked for longer, so no request leaves one running forever.
+func TestThePolicyBoundsACommandTheRequestLeftUnbounded(t *testing.T) {
+	run := newBlockingRunner()
+	m, _ := newManagerWithPolicy(t, run, env.Policy{ExecTimeout: 50 * time.Millisecond})
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, asked := range []time.Duration{0, time.Hour} {
+		start := time.Now()
+		_, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}}, asked)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout %v: err = %v, want the deadline", asked, err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("timeout %v: the command ran for %v", asked, elapsed)
+		}
+		<-run.started
 	}
 }
 
@@ -79,7 +107,7 @@ func TestCaptureWaitsForARunningExec(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	go m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}})
+	go m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"sleep"}}, 0)
 	<-run.started
 
 	captured := make(chan error, 1)

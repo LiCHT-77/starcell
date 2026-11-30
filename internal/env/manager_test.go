@@ -38,6 +38,10 @@ func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 }
 
 func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
+	return newManagerWithPolicy(t, run, env.DefaultPolicy())
+}
+
+func newManagerWithPolicy(t *testing.T, run runner.Runner, policy env.Policy) (*env.Manager, string) {
 	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
@@ -47,7 +51,7 @@ func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m, err := env.NewManager(root, layerfs.Copy{}, run)
+	m, err := env.NewManager(root, layerfs.Copy{}, run, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"})
+	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
