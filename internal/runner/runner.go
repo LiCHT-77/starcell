@@ -73,12 +73,15 @@ type Runner interface {
 
 var ErrUnsupported = errors.New("runner: backend unsupported on this platform")
 
-func Open(name string) (Runner, error) {
+// Open starts a backend on stateDir, which holds the state of the commands it
+// runs. The directory has to outlive the daemon: it is what a restart reads to
+// find the containers a previous one left behind.
+func Open(name, stateDir string) (Runner, error) {
 	switch name {
 	case "", "auto":
-		return defaultRunner()
+		return defaultRunner(stateDir)
 	case "crun":
-		return openCrun()
+		return openCrun(stateDir)
 	}
 	return nil, fmt.Errorf("runner: unknown backend %q", name)
 }

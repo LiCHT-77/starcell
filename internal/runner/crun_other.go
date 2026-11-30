@@ -2,6 +2,6 @@
 
 package runner
 
-func defaultRunner() (Runner, error) { return nil, ErrUnsupported }
+func defaultRunner(string) (Runner, error) { return nil, ErrUnsupported }
 
-func openCrun() (Runner, error) { return nil, ErrUnsupported }
+func openCrun(string) (Runner, error) { return nil, ErrUnsupported }

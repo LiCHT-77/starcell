@@ -42,11 +42,57 @@ func rootfs(t *testing.T) string {
 
 func crun(t *testing.T) *runner.Crun {
 	t.Helper()
-	run, err := runner.Open("crun")
+	return crunOn(t, filepath.Join(t.TempDir(), "run"))
+}
+
+func crunOn(t *testing.T, stateDir string) *runner.Crun {
+	t.Helper()
+	run, err := runner.Open("crun", stateDir)
 	if err != nil {
 		t.Skip(err)
 	}
 	return run.(*runner.Crun)
+}
+
+// A daemon that is killed leaves its containers running, and nothing else knows
+// their ids: the next one has to clear the state dir before it starts handing
+// out the same environments again.
+func TestARestartReclaimsWhatTheLastDaemonLeft(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "run")
+	run := crunOn(t, state)
+	left := make(chan error, 1)
+	go func() {
+		_, err := run.Run(context.Background(), runner.Spec{
+			ID: "env-restart", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64},
+		}, runner.Command{Argv: []string{"/bin/sleep", "600"}})
+		left <- err
+	}()
+	for start := time.Now(); ; {
+		out, err := exec.Command(run.Binary, "--root", state, "list").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(out), "running") {
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("the container never started: %s", out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	crunOn(t, state)
+
+	select {
+	case <-left:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the leftover command survived the restart")
+	}
+	if out, err := exec.Command(run.Binary, "--root", state, "list", "-q").Output(); err != nil {
+		t.Fatal(err)
+	} else if strings.TrimSpace(string(out)) != "" {
+		t.Errorf("crun state left behind: %q", out)
+	}
 }
 
 func TestCancellationStopsTheCommand(t *testing.T) {

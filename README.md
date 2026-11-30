@@ -27,6 +27,7 @@ Environment Runtime (Go)          cmd/starcelld
 <root>/images/<name>/        読み取り専用の rootfs（全環境で共有）
 <root>/environments/<id>/    env.json, upper/, work/, merged/
 <root>/snapshots/<id>/       snapshot.json, diff/
+<root>/run/                  crun の状態。起動時に前の daemon の置き残しを回収する
 ```
 
 環境の lower は `images/<name>` から始まり、スナップショットから複製した環境では `snapshots/<id>/diff` が積み上がる。書き込みは upper にしか入らないので、同じ image から 100 環境作ってもベースは 1 つしか置かれない。
