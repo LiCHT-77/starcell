@@ -1,1 +1,101 @@
 # asterism
+
+多数の AI エージェントに「1体につき1台の Linux 開発環境」を与えるためのランタイム。エージェント本体（LLM との対話、セッション状態）は環境の外で動き、シェルとファイル操作だけを環境に委譲する。
+
+- Agent Runtime: ホスト側で動く。LLM の認証情報とセッションを持つ。環境が壊れても状態は残る。
+- Environment Runtime (`asterismd`): Linux 環境の生成、コマンド実行、スナップショット、複製、破棄。AI については何も知らない。
+- Sandbox: 環境ごとのプロセス隔離とリソース制限。crun（OCI ランタイム）を呼ぶ。
+
+環境は「状態」であってプロセスではない。停止中の環境は常駐プロセスを持たず、ディスク上のメタデータとレイヤーだけで表される。コマンドを実行する間だけプロセスが生まれる。
+
+## 構成
+
+```
+Agent Runtime (TypeScript)        sdk/typescript
+  └─ createEnvironmentTools()     bash / read / write / edit / list
+        │ Unix domain socket + JSON over HTTP
+Environment Runtime (Go)          cmd/asterismd
+  ├─ internal/env                 Environment / Snapshot のライフサイクル
+  ├─ internal/layerfs             CoW ファイルシステム（overlay / copy）
+  └─ internal/runner              プロセス実行（crun / exec）
+```
+
+状態は 1 つのディレクトリに集約する。メタデータは環境ごとの `env.json` で、DB は使わない。
+
+```
+<root>/images/<name>/        読み取り専用の rootfs（全環境で共有）
+<root>/environments/<id>/    env.json, upper/, work/, merged/
+<root>/snapshots/<id>/       snapshot.json, diff/
+```
+
+環境の lower は `images/<name>` から始まり、スナップショットから複製した環境では `snapshots/<id>/diff` が積み上がる。書き込みは upper にしか入らないので、同じ image から 100 環境作ってもベースは 1 つしか置かれない。
+
+## バックエンド
+
+| | 用途 | 隔離 |
+|---|---|---|
+| `layerfs=overlay` | Linux、OverlayFS で lower を共有 | - |
+| `layerfs=copy` | 他プラットフォーム、lower を upper にコピー | - |
+| `runner=crun` | Linux、OCI 設定を生成して `crun run` | pid/ipc/uts/mount/cgroup namespace, cgroups v2, capability 制限 |
+| `runner=exec` | 開発機用。環境ディレクトリを cwd にして子プロセスを起動 | なし |
+
+`auto` は Linux で `overlay` + `crun`、それ以外で `copy` + `exec` を選ぶ。`exec` は隔離しないので、信頼できないコードを動かす場所では使わない。`GET /v1/info` の `isolated` で現在の構成が分かる。
+
+## 使う
+
+image は rootfs のディレクトリ。OCI イメージから作る例:
+
+```sh
+mkdir -p /var/lib/asterism/images/ubuntu-dev
+docker export "$(docker create ubuntu:24.04)" | tar -x -C /var/lib/asterism/images/ubuntu-dev
+```
+
+```sh
+go build -o bin/asterismd ./cmd/asterismd
+sudo bin/asterismd -root /var/lib/asterism -socket /run/asterism/asterismd.sock
+```
+
+```ts
+import { AsterismClient, createEnvironmentTools } from "@asterism/environment";
+
+const client = new AsterismClient({ socketPath: "/run/asterism/asterismd.sock" });
+const env = await client.create({
+  image: "ubuntu-dev",
+  limits: { memoryBytes: 2 * 1024 ** 3, cpuWeight: 100, maxPids: 256 },
+});
+
+await env.exec("apt-get install -y redis", { cwd: "/root" });
+const fork = await env.fork();          // snapshot してから CoW で複製
+const tools = createEnvironmentTools(env); // ハーネスに渡す
+await env.destroy();
+```
+
+## API
+
+ソケット上の JSON over HTTP。
+
+| | |
+|---|---|
+| `GET /v1/info` | バックエンドと image 一覧 |
+| `POST /v1/environments` | `{image, limits}` |
+| `GET /v1/environments`, `GET\|DELETE /v1/environments/{id}` | 一覧、取得、破棄 |
+| `POST /v1/environments/{id}/exec` | `{argv, cwd, env, stdin}` → `{exitCode, stdout, stderr}` |
+| `POST /v1/environments/{id}/snapshots` | 書き込みレイヤーを捕捉 |
+| `POST /v1/snapshots/{id}/clone` | スナップショットから環境を生成 |
+| `GET\|PUT\|DELETE /v1/environments/{id}/files?path=` | ファイル読み書き削除 |
+| `GET /v1/environments/{id}/files/list?path=` | ディレクトリ一覧 |
+
+## 検証
+
+```sh
+go test ./...
+cd sdk/typescript && node --test test   # asterismd を起動して API を通す
+```
+
+## 現状の範囲
+
+実装済みは、環境のライフサイクル、CoW によるスナップショットと複製、コマンド実行、ファイル API。
+
+未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、Btrfs サブボリューム、ディスククォータ、Nomad のジョブ定義。`crun` バックエンドは host network のまま動くため、環境ごとの独立した localhost はまだ無い。
+
+`overlay` と `crun` のバックエンドは Linux 専用で、現時点では macOS 上でのクロスコンパイル確認までしかしていない（Linux 実機での動作は未検証）。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
