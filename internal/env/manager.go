@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -339,23 +340,43 @@ type DirEntry struct {
 	Mtime string `json:"mtime"`
 }
 
-func (m *Manager) ReadFile(id, guest string) ([]byte, error) {
+// File is one open file in an environment. Closing it releases the mount the
+// environment holds while the file is open.
+type File struct {
+	*os.File
+	Size    int64
+	release func()
+}
+
+func (f *File) Close() error {
+	err := f.File.Close()
+	f.release()
+	return err
+}
+
+// Open hands the caller the file itself, so content moves between the
+// environment and the client without passing through the daemon's memory.
+func (m *Manager) Open(id, guest string) (*File, error) {
 	root, release, err := m.useID(id)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	data, err := fsroot.ReadFile(root, guest)
-	return data, fileError(guest, err)
+	f, size, err := fsroot.Open(root, guest)
+	if err != nil {
+		release()
+		return nil, fileError(guest, err)
+	}
+	return &File{File: f, Size: size, release: release}, nil
 }
 
-func (m *Manager) WriteFile(id, guest string, data []byte) error {
+func (m *Manager) WriteFile(id, guest string, content io.Reader) error {
 	root, release, err := m.useID(id)
 	if err != nil {
 		return err
 	}
 	defer release()
-	return fileError(guest, fsroot.WriteFile(root, guest, data))
+	_, err = fsroot.WriteFile(root, guest, content)
+	return fileError(guest, err)
 }
 
 func (m *Manager) RemoveFile(id, guest string) error {

@@ -22,7 +22,10 @@ function writeBusyboxImage(image: string): void {
   }
   fs.copyFileSync("/bin/busybox", path.join(image, "bin", "busybox"));
   fs.chmodSync(path.join(image, "bin", "busybox"), 0o755);
-  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm", "dd"]) {
+  for (const applet of [
+    "sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm", "dd",
+    "mkfifo", "mknod",
+  ]) {
     fs.symlinkSync("busybox", path.join(image, "bin", applet));
   }
   fs.writeFileSync(path.join(image, "workspace", "README"), "from image\n");
@@ -193,6 +196,19 @@ test("a file past the cap is refused instead of loaded into the runtime", async 
     (e: StarcellError) => e,
   );
   assert.equal(rejected?.code, "too_large");
+  await env.destroy();
+});
+
+test("a special file where a file is expected does not block the runtime", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  assert.equal((await env.exec("mkfifo /workspace/pipe")).exitCode, 0);
+
+  const error = await env.files.read("/workspace/pipe").then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(error?.code, "invalid_argument");
+  assert.equal((await env.exec("echo still alive")).stdout, "still alive\n");
   await env.destroy();
 });
 

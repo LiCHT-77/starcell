@@ -3,8 +3,10 @@ package env_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LiCHT-77/starcell/internal/env"
@@ -28,6 +30,19 @@ func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Co
 	r.spec = spec
 	r.cmd = cmd
 	return runner.Result{ExitCode: 0, Stdout: "ok\n"}, nil
+}
+
+func readFile(m *env.Manager, id, guest string) ([]byte, error) {
+	f, err := m.Open(id, guest)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func writeFile(m *env.Manager, id, guest, content string) error {
+	return m.WriteFile(id, guest, strings.NewReader(content))
 }
 
 func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
@@ -68,13 +83,13 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := m.ReadFile(a.ID, "/workspace/README"); err != nil || string(got) != "from image\n" {
+	if got, err := readFile(m, a.ID, "/workspace/README"); err != nil || string(got) != "from image\n" {
 		t.Fatalf("read seeded file: %q %v", got, err)
 	}
-	if err := m.WriteFile(a.ID, "/workspace/only-a.txt", []byte("a\n")); err != nil {
+	if err := writeFile(m, a.ID, "/workspace/only-a.txt", "a\n"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(b.ID, "/workspace/only-a.txt"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, b.ID, "/workspace/only-a.txt"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("environment b sees a's write: %v", err)
 	}
 }
@@ -133,7 +148,7 @@ func TestSnapshotForksTheWritableLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.WriteFile(e.ID, "/workspace/tool.txt", []byte("installed\n")); err != nil {
+	if err := writeFile(m, e.ID, "/workspace/tool.txt", "installed\n"); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := m.Capture(e.ID)
@@ -144,13 +159,13 @@ func TestSnapshotForksTheWritableLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := m.ReadFile(fork.ID, "/workspace/tool.txt"); err != nil || string(got) != "installed\n" {
+	if got, err := readFile(m, fork.ID, "/workspace/tool.txt"); err != nil || string(got) != "installed\n" {
 		t.Fatalf("clone lost snapshot state: %q %v", got, err)
 	}
-	if err := m.WriteFile(fork.ID, "/workspace/after-fork.txt", nil); err != nil {
+	if err := writeFile(m, fork.ID, "/workspace/after-fork.txt", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(e.ID, "/workspace/after-fork.txt"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, e.ID, "/workspace/after-fork.txt"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("fork write leaked to parent: %v", err)
 	}
 	if fork.Parent != snap.ID {
@@ -164,7 +179,7 @@ func TestFilePathsCannotEscape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(e.ID, "/../../../etc/hosts"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, e.ID, "/../../../etc/hosts"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("path escape not confined: %v", err)
 	}
 	if _, err := m.Get("../../etc"); !errors.Is(err, env.ErrInvalid) {

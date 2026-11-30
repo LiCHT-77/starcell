@@ -2,13 +2,29 @@ package fsroot_test
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/LiCHT-77/starcell/internal/fsroot"
 )
+
+func readFile(root, guest string) ([]byte, error) {
+	f, _, err := fsroot.Open(root, guest)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func writeFile(root, guest, content string) error {
+	_, err := fsroot.WriteFile(root, guest, strings.NewReader(content))
+	return err
+}
 
 func newRoot(t *testing.T) (root, outside string) {
 	t.Helper()
@@ -26,10 +42,10 @@ func newRoot(t *testing.T) (root, outside string) {
 
 func TestOperationsOnOrdinaryPaths(t *testing.T) {
 	root, _ := newRoot(t)
-	if err := fsroot.WriteFile(root, "/workspace/deep/app.ts", []byte("const port = 3000;\n")); err != nil {
+	if err := writeFile(root, "/workspace/deep/app.ts", "const port = 3000;\n"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := fsroot.ReadFile(root, "/workspace/deep/app.ts"); err != nil || string(got) != "const port = 3000;\n" {
+	if got, err := readFile(root, "/workspace/deep/app.ts"); err != nil || string(got) != "const port = 3000;\n" {
 		t.Fatalf("read back: %q %v", got, err)
 	}
 	entries, err := fsroot.ReadDir(root, "/workspace")
@@ -39,8 +55,29 @@ func TestOperationsOnOrdinaryPaths(t *testing.T) {
 	if err := fsroot.RemoveAll(root, "/workspace/deep"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fsroot.ReadFile(root, "/workspace/deep/app.ts"); !os.IsNotExist(err) {
+	if _, err := readFile(root, "/workspace/deep/app.ts"); !os.IsNotExist(err) {
 		t.Fatalf("still readable after remove: %v", err)
+	}
+}
+
+// A process in the environment can put a FIFO or a device where the agent
+// expects a file. Opening the FIFO would block the daemon until someone writes
+// to it, so the file API only ever opens a regular file.
+func TestSpecialFilesAreRefused(t *testing.T) {
+	root, _ := newRoot(t)
+	fifo := filepath.Join(root, "workspace", "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := readFile(root, "/workspace/pipe"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("read a FIFO: %v", err)
+	}
+	if err := writeFile(root, "/workspace/pipe", "x"); !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENXIO) {
+		t.Fatalf("wrote to a FIFO: %v", err)
+	}
+	if _, err := readFile(root, "/workspace"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("read a directory: %v", err)
 	}
 }
 
@@ -62,13 +99,13 @@ func TestReadStopsAtTheCap(t *testing.T) {
 	}
 
 	sparse(fsroot.MaxFileBytes)
-	got, err := fsroot.ReadFile(root, "/workspace/big")
+	got, err := readFile(root, "/workspace/big")
 	if err != nil || len(got) != fsroot.MaxFileBytes {
 		t.Fatalf("at the cap: %d bytes %v", len(got), err)
 	}
 
 	sparse(fsroot.MaxFileBytes + 1)
-	if _, err := fsroot.ReadFile(root, "/workspace/big"); !errors.Is(err, syscall.EFBIG) {
+	if _, err := readFile(root, "/workspace/big"); !errors.Is(err, syscall.EFBIG) {
 		t.Fatalf("one byte over the cap: %v", err)
 	}
 }
@@ -83,14 +120,14 @@ func TestPathsOutOfTheRootAreNotReached(t *testing.T) {
 		}
 	}
 
-	if got, err := fsroot.ReadFile(root, "/workspace/link"); err == nil {
+	if got, err := readFile(root, "/workspace/link"); err == nil {
 		t.Errorf("read the host file through a symlink: %q", got)
 	}
-	if _, err := fsroot.ReadFile(root, "/../../outside"); err == nil {
+	if _, err := readFile(root, "/../../outside"); err == nil {
 		t.Error("read escaped through ..")
 	}
-	fsroot.WriteFile(root, "/workspace/link", []byte("overwritten"))
-	fsroot.WriteFile(root, "/workspace/up/escaped", []byte("x"))
+	writeFile(root, "/workspace/link", "overwritten")
+	writeFile(root, "/workspace/up/escaped", "x")
 	fsroot.RemoveAll(root, "/workspace/link")
 
 	if host, err := os.ReadFile(outside); err != nil || string(host) != "host\n" {

@@ -55,7 +55,7 @@ func TestAnIdleEnvironmentHoldsNoMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoMount(t, root, "create")
-	if err := m.WriteFile(e.ID, "/workspace/app.ts", []byte("x\n")); err != nil {
+	if err := writeFile(m, e.ID, "/workspace/app.ts", "x\n"); err != nil {
 		t.Fatal(err)
 	}
 	assertNoMount(t, root, "a file write")
