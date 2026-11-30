@@ -65,7 +65,13 @@ func (Copy) Release(Layers) error { return nil }
 
 func (Copy) Capture(l Layers, dst string) error { return CopyTree(l.Upper, dst) }
 
+// CopyTree reproduces a layer: what overlay stores in it, including whiteout
+// devices, opaque xattrs, ownership and the full mode bits, not only its files.
 func CopyTree(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	links := map[uint64]string{}
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -74,28 +80,16 @@ func CopyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dst, rel)
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		switch {
-		case d.IsDir():
-			return os.MkdirAll(target, info.Mode().Perm())
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			return os.Symlink(link, target)
-		case info.Mode().IsRegular():
-			return copyFile(path, target, info.Mode().Perm())
-		}
-		return nil
+		return copyNode(path, filepath.Join(dst, rel), info, links)
 	})
+}
+
+func modeBits(m os.FileMode) os.FileMode {
+	return m & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

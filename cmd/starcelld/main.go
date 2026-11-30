@@ -23,7 +23,7 @@ func main() {
 	root := flag.String("root", "/var/lib/starcell", "directory holding images, environments and snapshots")
 	socket := flag.String("socket", "/run/starcell/starcelld.sock", "unix socket to listen on")
 	fsName := flag.String("layerfs", "auto", "filesystem backend: auto|overlay|copy")
-	runName := flag.String("runner", "auto", "process backend: auto|crun|exec")
+	runName := flag.String("runner", "auto", "process backend: auto|crun")
 	flag.Parse()
 
 	fs, err := layerfs.Open(*fsName)
@@ -52,7 +52,7 @@ func main() {
 		log.Fatalf("chmod socket: %v", err)
 	}
 
-	server := &http.Server{Handler: httpapi.Handler(manager)}
+	server := &http.Server{Handler: httpapi.Handler(manager), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -62,8 +62,9 @@ func main() {
 		server.Shutdown(shutdown)
 	}()
 
-	log.Printf("starcelld listening on %s (layerfs=%s runner=%s isolated=%t)",
-		*socket, fs.Name(), run.Name(), run.Isolated())
+	isolation := run.Isolation()
+	log.Printf("starcelld listening on %s (layerfs=%s runner=%s namespaces=%v network=%s seccomp=%s)",
+		*socket, fs.Name(), run.Name(), isolation.Namespaces, isolation.Network, isolation.Seccomp)
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}

@@ -1,0 +1,109 @@
+//go:build linux
+
+package runner_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LiCHT-77/starcell/internal/runner"
+)
+
+// A busybox rootfs is enough to run a shell, and the environment runs its own,
+// not the host's.
+func rootfs(t *testing.T) string {
+	t.Helper()
+	busybox, err := os.ReadFile("/bin/busybox")
+	if err != nil {
+		t.Skip("no busybox to build a rootfs from:", err)
+	}
+	root := t.TempDir()
+	for _, dir := range []string{"bin", "proc", "dev", "sys", "tmp", "root"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "busybox"), busybox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare"} {
+		if err := os.Symlink("busybox", filepath.Join(root, "bin", applet)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func crun(t *testing.T) *runner.Crun {
+	t.Helper()
+	run, err := runner.Open("crun")
+	if err != nil {
+		t.Skip(err)
+	}
+	return run.(*runner.Crun)
+}
+
+func TestCancellationStopsTheCommand(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-cancel", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64}}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := run.Run(ctx, spec, runner.Command{Argv: []string{"/bin/sleep", "30"}})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the deadline", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("the command kept running for %v after the deadline", elapsed)
+	}
+	if out, err := exec.Command(run.Binary, "--root", run.StateDir, "list", "-q").Output(); err != nil {
+		t.Fatal(err)
+	} else if strings.TrimSpace(string(out)) != "" {
+		t.Errorf("crun state left behind: %q", out)
+	}
+}
+
+func TestOutputIsCapped(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-output", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", "yes 0123456789abcdef | head -c 4000000"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated {
+		t.Error("4 MB of output was not reported as truncated")
+	}
+	if len(res.Stdout) > 1<<20 {
+		t.Errorf("stdout kept %d bytes", len(res.Stdout))
+	}
+}
+
+// The seccomp filter denies a nested user namespace, which would otherwise hand
+// back the capabilities the container does not have.
+func TestNestedUserNamespaceIsDenied(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-userns", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", "echo $(echo forked); unshare -U /bin/echo escaped"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Stdout, "forked\n") {
+		t.Fatalf("an ordinary fork stopped working: %+v", res)
+	}
+	if strings.Contains(res.Stdout, "escaped") {
+		t.Errorf("a nested user namespace was allowed: %+v", res)
+	}
+}

@@ -12,6 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
+	"time"
+)
+
+const (
+	maxStreamBytes = 1 << 20
+	killGrace      = 5 * time.Second
 )
 
 func defaultRunner() (Runner, error) { return openCrun() }
@@ -28,22 +35,21 @@ func openCrun() (Runner, error) {
 	return &Crun{Binary: bin, StateDir: state}, nil
 }
 
-// IDMapping maps container ids [0, Size) onto host ids starting at HostID.
-type IDMapping struct {
-	HostID uint32 `json:"hostID"`
-	Size   uint32 `json:"size"`
-}
-
 type Crun struct {
 	Binary   string
 	StateDir string
-	UIDMap   *IDMapping
-	GIDMap   *IDMapping
 }
 
 func (*Crun) Name() string { return "crun" }
 
-func (*Crun) Isolated() bool { return true }
+func (*Crun) Isolation() Isolation {
+	return Isolation{
+		Namespaces:    []string{"pid", "ipc", "uts", "mount", "cgroup"},
+		Network:       "host",
+		Seccomp:       "denylist",
+		UserNamespace: false,
+	}
+}
 
 func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) {
 	if len(cmd.Argv) == 0 {
@@ -62,16 +68,42 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 		return Result{}, err
 	}
 	id := spec.ID + "-" + randomHex(4)
+	defer c.remove(id)
+
 	proc := exec.CommandContext(ctx, c.Binary, "--root", c.StateDir, "run", "--bundle", bundle, id)
+	proc.Cancel = func() error { return c.crun("kill", "--all", id, "KILL") }
+	proc.WaitDelay = killGrace
+	stdout, stderr := &capped{limit: maxStreamBytes}, &capped{limit: maxStreamBytes}
 	proc.Stdin = bytes.NewReader(cmd.Stdin)
-	var stdout, stderr bytes.Buffer
-	proc.Stdout = &stdout
-	proc.Stderr = &stderr
-	code, err := exitCode(proc.Run())
-	if err != nil {
-		return Result{}, fmt.Errorf("runner: crun run: %w: %s", err, stderr.String())
+	proc.Stdout = stdout
+	proc.Stderr = stderr
+	runErr := proc.Run()
+	if ctx.Err() != nil {
+		return Result{}, fmt.Errorf("runner: %s stopped: %w", id, ctx.Err())
 	}
-	return Result{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+	code, err := exitCode(runErr)
+	if err != nil {
+		return Result{}, fmt.Errorf("runner: crun run: %w: %s", err, stderr)
+	}
+	return Result{
+		ExitCode:  code,
+		Stdout:    stdout.String(),
+		Stderr:    stderr.String(),
+		Truncated: stdout.truncated() || stderr.truncated(),
+	}, nil
+}
+
+// crun run leaves a stopped container in its state dir when it is killed.
+func (c *Crun) remove(id string) {
+	c.crun("delete", "--force", id)
+}
+
+func (c *Crun) crun(args ...string) error {
+	out, err := exec.Command(c.Binary, append([]string{"--root", c.StateDir}, args...)...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("runner: crun %s: %w: %s", args[0], err, out)
+	}
+	return nil
 }
 
 func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
@@ -82,6 +114,7 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 		"namespaces":  namespaces,
 		"cgroupsPath": "starcell/" + spec.ID,
 		"resources":   resources(spec.Limits),
+		"seccomp":     seccomp(),
 		"maskedPaths": []string{
 			"/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
 			"/proc/timer_list", "/proc/sched_debug", "/sys/firmware",
@@ -89,12 +122,6 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 		"readonlyPaths": []string{
 			"/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger",
 		},
-	}
-	if c.UIDMap != nil && c.GIDMap != nil {
-		namespaces = append(namespaces, map[string]any{"type": "user"})
-		linux["namespaces"] = namespaces
-		linux["uidMappings"] = []map[string]any{{"containerID": 0, "hostID": c.UIDMap.HostID, "size": c.UIDMap.Size}}
-		linux["gidMappings"] = []map[string]any{{"containerID": 0, "hostID": c.GIDMap.HostID, "size": c.GIDMap.Size}}
 	}
 	cwd := cmd.Cwd
 	if cwd == "" {
@@ -135,8 +162,8 @@ func resources(l Limits) map[string]any {
 	if l.MemoryBytes > 0 {
 		out["memory"] = map[string]any{"limit": l.MemoryBytes}
 	}
-	if l.CPUWeight > 0 {
-		out["cpu"] = map[string]any{"shares": l.CPUWeight}
+	if l.CPUShares > 0 {
+		out["cpu"] = map[string]any{"shares": l.CPUShares}
 	}
 	if l.MaxPIDs > 0 {
 		out["pids"] = map[string]any{"limit": l.MaxPIDs}
@@ -150,6 +177,33 @@ func capabilities() map[string]any {
 		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD",
 	}
 	return map[string]any{"bounding": set, "effective": set, "permitted": set}
+}
+
+// seccomp denies what the capability set does not already gate: a nested user
+// namespace would hand the environment back the capabilities taken from it, and
+// the rest is kernel attack surface no development workload needs.
+func seccomp() map[string]any {
+	const cloneNewUser = 0x10000000
+	denied := []string{
+		"add_key", "request_key", "keyctl", "bpf", "perf_event_open", "userfaultfd",
+		"kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module",
+		"open_by_handle_at", "fsopen", "fsconfig", "fsmount", "open_tree", "move_mount",
+		"io_uring_setup", "io_uring_enter", "io_uring_register",
+	}
+	return map[string]any{
+		"defaultAction": "SCMP_ACT_ALLOW",
+		"syscalls": []map[string]any{
+			{"names": denied, "action": "SCMP_ACT_ERRNO", "errnoRet": uint(syscall.EPERM)},
+			// glibc falls back to clone when clone3 reports ENOSYS, and clone
+			// takes its flags where seccomp can read them.
+			{"names": []string{"clone3"}, "action": "SCMP_ACT_ERRNO", "errnoRet": uint(syscall.ENOSYS)},
+			{"names": []string{"clone", "unshare"}, "action": "SCMP_ACT_ERRNO",
+				"errnoRet": uint(syscall.EPERM),
+				"args": []map[string]any{
+					{"index": 0, "value": cloneNewUser, "valueTwo": cloneNewUser, "op": "SCMP_CMP_MASKED_EQ"},
+				}},
+		},
+	}
 }
 
 func randomHex(n int) string {

@@ -49,6 +49,7 @@ export function createEnvironmentTools(env: Environment): EnvironmentTool[] {
       execute: async (input) => {
         const result = await env.exec(str(input, "command"), { cwd: optionalStr(input, "cwd") });
         const parts = [result.stdout, result.stderr].filter((p) => p !== "");
+        if (result.truncated) parts.push("[output truncated]");
         const output = parts.join("\n");
         return result.exitCode === 0 ? output : `exit ${result.exitCode}\n${output}`;
       },

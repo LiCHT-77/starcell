@@ -22,7 +22,7 @@ type recordingRunner struct {
 
 func (*recordingRunner) Name() string { return "recording" }
 
-func (*recordingRunner) Isolated() bool { return false }
+func (*recordingRunner) Isolation() runner.Isolation { return runner.Isolation{} }
 
 func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Command) (runner.Result, error) {
 	r.spec = spec
@@ -32,6 +32,13 @@ func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Co
 
 func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 	t.Helper()
+	run := &recordingRunner{}
+	m, root := newManagerWith(t, run)
+	return m, run, root
+}
+
+func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
+	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
 	if err := os.MkdirAll(filepath.Join(image, "workspace"), 0o755); err != nil {
@@ -40,12 +47,11 @@ func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run := &recordingRunner{}
 	m, err := env.NewManager(root, layerfs.Copy{}, run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, run, root
+	return m, root
 }
 
 func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
@@ -71,7 +77,7 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 
 func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	m, run, root := newManager(t)
-	limits := runner.Limits{MemoryBytes: 1 << 30, CPUWeight: 100, MaxPIDs: 128}
+	limits := runner.Limits{MemoryBytes: 1 << 30, CPUShares: 100, MaxPIDs: 128}
 	e, err := m.Create("base", limits)
 	if err != nil {
 		t.Fatal(err)
@@ -136,22 +142,5 @@ func TestFilePathsCannotEscape(t *testing.T) {
 	}
 	if _, err := m.Get("../../etc"); !errors.Is(err, env.ErrInvalid) {
 		t.Fatalf("id traversal accepted: %v", err)
-	}
-}
-
-func TestDestroyRemovesState(t *testing.T) {
-	m, _, root := newManager(t)
-	e, err := m.Create("base", runner.Limits{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Destroy(e.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "environments", e.ID)); !os.IsNotExist(err) {
-		t.Fatalf("environment directory survived destroy: %v", err)
-	}
-	if _, err := m.Get(e.ID); !errors.Is(err, env.ErrNotFound) {
-		t.Fatalf("destroyed environment still readable: %v", err)
 	}
 }

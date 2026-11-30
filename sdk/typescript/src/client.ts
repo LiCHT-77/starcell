@@ -2,7 +2,7 @@ import http from "node:http";
 
 export type Limits = {
   memoryBytes?: number;
-  cpuWeight?: number;
+  cpuShares?: number;
   maxPids?: number;
 };
 
@@ -29,12 +29,14 @@ export type ExecRequest = {
   cwd?: string;
   env?: Record<string, string>;
   stdin?: string;
+  timeoutMs?: number;
 };
 
 export type ExecResult = {
   exitCode: number;
   stdout: string;
   stderr: string;
+  truncated: boolean;
 };
 
 export type DirEntry = {
@@ -45,10 +47,17 @@ export type DirEntry = {
   mtime: string;
 };
 
+export type Isolation = {
+  namespaces: string[];
+  network: string;
+  seccomp: string;
+  userNamespace: boolean;
+};
+
 export type RuntimeInfo = {
   layerfs: string;
   runner: string;
-  isolated: boolean;
+  isolation: Isolation;
   images: string[];
 };
 
@@ -148,6 +157,10 @@ export class StarcellClient {
     return this.json("GET", "/v1/snapshots");
   }
 
+  async deleteSnapshot(snapshotId: string): Promise<void> {
+    await this.raw("DELETE", `/v1/snapshots/${encodeURIComponent(snapshotId)}`);
+  }
+
   async restore(snapshotId: string, limits?: Limits): Promise<Environment> {
     const record = await this.json<EnvironmentRecord>(
       "POST",
@@ -175,10 +188,13 @@ export class Environment {
     return `/v1/environments/${encodeURIComponent(this.record.id)}`;
   }
 
-  exec(command: string | ExecRequest, options?: { cwd?: string }): Promise<ExecResult> {
+  exec(
+    command: string | ExecRequest,
+    options?: { cwd?: string; timeoutMs?: number },
+  ): Promise<ExecResult> {
     const request: ExecRequest =
       typeof command === "string"
-        ? { argv: ["/bin/sh", "-c", command], cwd: options?.cwd }
+        ? { argv: ["/bin/sh", "-c", command], cwd: options?.cwd, timeoutMs: options?.timeoutMs }
         : command;
     return this.client.json("POST", `${this.base}/exec`, request);
   }
