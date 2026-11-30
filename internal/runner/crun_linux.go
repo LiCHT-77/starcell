@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -21,18 +22,18 @@ const (
 	killGrace      = 5 * time.Second
 )
 
-func defaultRunner() (Runner, error) { return openCrun() }
+func defaultRunner(stateDir string) (Runner, error) { return openCrun(stateDir) }
 
-func openCrun() (Runner, error) {
+func openCrun(stateDir string) (Runner, error) {
 	bin, err := exec.LookPath("crun")
 	if err != nil {
 		return nil, fmt.Errorf("runner: crun not found in PATH: %w", err)
 	}
-	state, err := os.MkdirTemp("", "starcell-crun-")
-	if err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Crun{Binary: bin, StateDir: state}, nil
+	c := &Crun{Binary: bin, StateDir: stateDir}
+	return c, c.reclaim()
 }
 
 type Crun struct {
@@ -60,14 +61,14 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 		return Result{}, err
 	}
 	defer os.RemoveAll(bundle)
-	config, err := json.Marshal(c.ociConfig(spec, cmd))
+	id := spec.ID + "-" + randomHex(4)
+	config, err := json.Marshal(c.ociConfig(spec, cmd, id))
 	if err != nil {
 		return Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(bundle, "config.json"), config, 0o600); err != nil {
 		return Result{}, err
 	}
-	id := spec.ID + "-" + randomHex(4)
 	defer c.remove(id)
 
 	proc := exec.CommandContext(ctx, c.Binary, "--root", c.StateDir, "run", "--bundle", bundle, id)
@@ -93,6 +94,46 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 	}, nil
 }
 
+// reclaim clears what an earlier daemon left in the state dir. Those containers
+// write to the same environments as the ones this daemon is about to start, and
+// nothing else is going to stop them: the daemon that knew their ids is gone.
+func (c *Crun) reclaim() error {
+	left, err := c.containers()
+	if err != nil {
+		return err
+	}
+	for _, id := range left {
+		c.remove(id)
+	}
+	bundles, err := filepath.Glob(filepath.Join(c.StateDir, "bundle-*"))
+	if err != nil {
+		return err
+	}
+	for _, bundle := range bundles {
+		if err := os.RemoveAll(bundle); err != nil {
+			return err
+		}
+	}
+	// The end state is what decides, not whether each delete worked: one that
+	// went away on its own in between is reclaimed, and one that will not die is
+	// a reason to refuse to start, since it keeps writing to an environment this
+	// daemon is about to hand out.
+	if left, err = c.containers(); err != nil {
+		return err
+	} else if len(left) > 0 {
+		return fmt.Errorf("runner: %v left running in %s", left, c.StateDir)
+	}
+	return nil
+}
+
+func (c *Crun) containers() ([]string, error) {
+	out, err := exec.Command(c.Binary, "--root", c.StateDir, "list", "-q").Output()
+	if err != nil {
+		return nil, fmt.Errorf("runner: crun list: %w", err)
+	}
+	return strings.Fields(string(out)), nil
+}
+
 // crun run leaves a stopped container in its state dir when it is killed.
 func (c *Crun) remove(id string) {
 	c.crun("delete", "--force", id)
@@ -106,13 +147,16 @@ func (c *Crun) crun(args ...string) error {
 	return nil
 }
 
-func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
+func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
 	namespaces := []map[string]any{
 		{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "cgroup"},
 	}
 	linux := map[string]any{
-		"namespaces":  namespaces,
-		"cgroupsPath": "starcell/" + spec.ID,
+		"namespaces": namespaces,
+		// Under the environment, so the commands of one environment are grouped,
+		// but one per command: crun signals and deletes a whole cgroup, which on a
+		// shared one reaches the other commands of the same environment.
+		"cgroupsPath": "starcell/" + spec.ID + "/" + id,
 		"resources":   resources(spec.Limits),
 		"seccomp":     seccomp(),
 		"maskedPaths": []string{

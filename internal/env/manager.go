@@ -21,18 +21,21 @@ var ErrInUse = errors.New("in use")
 
 // Policy is what the daemon enforces on every environment, whatever the request
 // asks for. ExecTimeout is both the default and the ceiling for one command,
-// Limits fills what a create request leaves out, and MaxCommands bounds how
-// many commands run at once across every environment.
+// TransferTimeout bounds one file transfer, Limits fills what a create request
+// leaves out, and MaxCommands bounds how many commands run at once across every
+// environment.
 type Policy struct {
-	ExecTimeout time.Duration
-	MaxCommands int
-	Limits      runner.Limits
+	ExecTimeout     time.Duration
+	TransferTimeout time.Duration
+	MaxCommands     int
+	Limits          runner.Limits
 }
 
 func DefaultPolicy() Policy {
 	return Policy{
-		ExecTimeout: 5 * time.Minute,
-		MaxCommands: 128,
+		ExecTimeout:     5 * time.Minute,
+		TransferTimeout: 5 * time.Minute,
+		MaxCommands:     128,
 		Limits: runner.Limits{
 			MemoryBytes: 2 << 30,
 			CPUShares:   1024,
@@ -89,6 +92,11 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
 	return m.fs.Name(), m.run.Name(), m.run.Isolation()
 }
+
+// TransferTimeout is how long a file transfer may hold the environment it reads
+// or writes. A client that stops reading or sending would otherwise hold it,
+// and the mount under it, for as long as its connection lives.
+func (m *Manager) TransferTimeout() time.Duration { return m.policy.TransferTimeout }
 
 func (m *Manager) Images() ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(m.root, "images"))
@@ -204,7 +212,9 @@ func (m *Manager) Destroy(id string) error {
 }
 
 // Exec runs one command. timeout bounds it; zero asks for the policy's own, and
-// a longer one is clamped to it, so no request leaves a command unbounded.
+// a longer one is clamped to it, so no request leaves a command unbounded. The
+// limits are resolved here too, so metadata written before the policy existed
+// does not run uncapped.
 func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeout time.Duration) (runner.Result, error) {
 	defer m.shared(id)()
 	ctx, done, err := m.command(ctx, id, timeout)
@@ -236,7 +246,11 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 			"TERM": "xterm-256color",
 		}
 	}
-	return m.run.Run(ctx, runner.Spec{ID: e.ID, Root: root, Limits: e.Limits}, cmd)
+	return m.run.Run(ctx, runner.Spec{
+		ID:     e.ID,
+		Root:   root,
+		Limits: e.Limits.OrDefault(m.policy.Limits),
+	}, cmd)
 }
 
 func (m *Manager) Capture(id string) (Snapshot, error) {
@@ -256,13 +270,17 @@ func (m *Manager) Capture(id string) (Snapshot, error) {
 		ID:            newID("snap"),
 		EnvironmentID: e.ID,
 		Image:         e.Image,
-		Lower:         e.Lower,
+		Lower:         []string{},
 		CreatedAt:     time.Now().UTC(),
 	}
 	s.Diff = filepath.Join("snapshots", s.ID, "diff")
-	if err := m.fs.Capture(m.layers(e), filepath.Join(m.root, s.Diff)); err != nil {
+	complete, err := m.fs.Capture(m.layers(e), filepath.Join(m.root, s.Diff))
+	if err != nil {
 		os.RemoveAll(m.snapshotDir(s.ID))
 		return Snapshot{}, err
+	}
+	if !complete {
+		s.Lower = e.Lower
 	}
 	if err := writeJSON(m.snapshotMetaPath(s.ID), s); err != nil {
 		os.RemoveAll(m.snapshotDir(s.ID))

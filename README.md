@@ -27,6 +27,7 @@ Environment Runtime (Go)          cmd/starcelld
 <root>/images/<name>/        読み取り専用の rootfs（全環境で共有）
 <root>/environments/<id>/    env.json, upper/, work/, merged/
 <root>/snapshots/<id>/       snapshot.json, diff/
+<root>/run/                  crun の状態。起動時に前の daemon の置き残しを回収する
 ```
 
 環境の lower は `images/<name>` から始まり、スナップショットから複製した環境では `snapshots/<id>/diff` が積み上がる。書き込みは upper にしか入らないので、同じ image から 100 環境作ってもベースは 1 つしか置かれない。
@@ -63,8 +64,9 @@ Environment Runtime (Go)          cmd/starcelld
 | | 既定 | |
 |---|---|---|
 | `-exec-timeout` | 5m | 1 コマンドの既定値と上限。リクエストの `timeoutMs` はこれより短くしかできない |
+| `-transfer-timeout` | 5m | 1 ファイル転送の期限。読まなくなったクライアントが環境を持ち続けるのを防ぐ |
 | `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
-| メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める |
+| メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める。cgroup はコマンドごと |
 | CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
 | プロセス数 | 512 | |
 

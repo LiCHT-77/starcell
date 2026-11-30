@@ -27,6 +27,8 @@ func main() {
 	policy := env.DefaultPolicy()
 	flag.DurationVar(&policy.ExecTimeout, "exec-timeout", policy.ExecTimeout,
 		"default and ceiling for one command; 0 removes the bound")
+	flag.DurationVar(&policy.TransferTimeout, "transfer-timeout", policy.TransferTimeout,
+		"deadline for one file transfer; 0 removes the bound")
 	flag.IntVar(&policy.MaxCommands, "max-commands", policy.MaxCommands,
 		"commands running at once across every environment; 0 removes the bound")
 	flag.Parse()
@@ -35,7 +37,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	run, err := runner.Open(*runName)
+	run, err := runner.Open(*runName, filepath.Join(*root, "run"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -60,7 +62,9 @@ func main() {
 	server := &http.Server{Handler: httpapi.Handler(manager), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -73,5 +77,6 @@ func main() {
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
+	<-stopped
 	os.Remove(*socket)
 }

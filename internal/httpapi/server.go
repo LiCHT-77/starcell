@@ -139,6 +139,7 @@ func Handler(m *env.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/environments/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		bound(w, m.TransferTimeout())
 		f, err := m.Open(r.PathValue("id"), r.URL.Query().Get("path"))
 		if err != nil {
 			fail(w, err)
@@ -151,6 +152,7 @@ func Handler(m *env.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("PUT /v1/environments/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		bound(w, m.TransferTimeout())
 		body := http.MaxBytesReader(w, r.Body, fsroot.MaxFileBytes)
 		if err := m.WriteFile(r.PathValue("id"), r.URL.Query().Get("path"), body); err != nil {
 			fail(w, err)
@@ -177,6 +179,19 @@ func Handler(m *env.Manager) http.Handler {
 	})
 
 	return mux
+}
+
+// bound puts a deadline on the transfer of one file, which the environment is
+// held for: a client that stalls then loses its grip on the environment instead
+// of blocking a destroy for as long as it stays connected.
+func bound(w http.ResponseWriter, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(d)
+	rc.SetReadDeadline(deadline)
+	rc.SetWriteDeadline(deadline)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
