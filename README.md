@@ -70,12 +70,15 @@ Environment Runtime (Go)          cmd/starcelld
 | `-transfer-timeout` | 5m | 1 ファイル転送の期限。読まなくなったクライアントが環境を持ち続けるのを防ぐ |
 | `-network` | auto | `nat` はコマンドごとに network namespace。`host` はホストと共有する選択 |
 | `-disk-reserve` | 2 GiB | 状態ファイルシステムに残す空き。切ったら書く操作は 507 で断る |
+| `-memory-budget` | daemon の cgroup | 同時に走るコマンドが合計で約束できるメモリ。超える分は順番を待つ |
 | `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
 | メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める。cgroup はコマンドごと |
 | CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
 | プロセス数 | 512 | |
 
 `limits` を省略した環境が上限なしになることはない。環境ごとに変えるなら作成時に `limits` を渡す。
+
+同時実行の判定は数だけでなくメモリでも行う。コマンドは自分の `memoryBytes` を `-memory-budget` から予約してから起動し、足りなければ自分の期限まで待つ。既定の予算は daemon 自身の cgroup の上限（Nomad なら allocation のメモリ）で、なければマシンの総メモリ。`-max-commands` だけでは 128 コマンド × 2 GiB を許してしまい、allocation の OOM で starcelld ごと死ぬ。
 
 ## 使う
 

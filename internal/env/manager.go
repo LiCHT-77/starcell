@@ -26,13 +26,15 @@ var (
 // asks for. ExecTimeout is both the default and the ceiling for one command,
 // TransferTimeout bounds one file transfer, Limits fills what a create request
 // leaves out, MaxCommands bounds how many commands run at once across every
-// environment, and DiskReserve is the free space on the state filesystem that
-// no environment is allowed to spend.
+// environment, DiskReserve is the free space on the state filesystem that no
+// environment is allowed to spend, and MemoryBudget is the memory the commands
+// running at once may promise between them.
 type Policy struct {
 	ExecTimeout     time.Duration
 	TransferTimeout time.Duration
 	MaxCommands     int
 	DiskReserve     int64
+	MemoryBudget    int64
 	Limits          runner.Limits
 }
 
@@ -59,6 +61,7 @@ type Manager struct {
 	// slots bounds the commands running at once, so the host does not carry one
 	// process tree per environment at the same time.
 	slots  chan struct{}
+	memory *memory
 	mu     sync.Mutex
 	open   map[string]int
 	guards map[string]*guard
@@ -86,7 +89,7 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*
 		}
 	}
 	m := &Manager{
-		root: abs, fs: fs, run: run, policy: policy,
+		root: abs, fs: fs, run: run, policy: policy, memory: newMemory(policy.MemoryBudget),
 		open: map[string]int{}, guards: map[string]*guard{},
 	}
 	if policy.MaxCommands > 0 {
@@ -251,6 +254,12 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 	if err != nil {
 		return runner.Result{}, err
 	}
+	limits := e.Limits.OrDefault(m.policy.Limits)
+	unreserve, err := m.memory.reserve(ctx, limits.MemoryBytes)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	defer unreserve()
 	root, release, err := m.use(e)
 	if err != nil {
 		return runner.Result{}, err
@@ -263,11 +272,7 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 			"TERM": "xterm-256color",
 		}
 	}
-	res, err := m.run.Run(ctx, runner.Spec{
-		ID:     e.ID,
-		Root:   root,
-		Limits: e.Limits.OrDefault(m.policy.Limits),
-	}, cmd)
+	res, err := m.run.Run(ctx, runner.Spec{ID: e.ID, Root: root, Limits: limits}, cmd)
 	if watch.breached.Load() {
 		return runner.Result{}, fmt.Errorf("%w: the command was stopped before it spent the reserve on %s",
 			ErrNoSpace, m.root)
