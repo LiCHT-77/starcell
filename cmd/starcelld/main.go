@@ -16,6 +16,7 @@ import (
 	"github.com/LiCHT-77/starcell/internal/env"
 	"github.com/LiCHT-77/starcell/internal/httpapi"
 	"github.com/LiCHT-77/starcell/internal/layerfs"
+	"github.com/LiCHT-77/starcell/internal/network"
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
@@ -24,6 +25,7 @@ func main() {
 	socket := flag.String("socket", "/run/starcell/starcelld.sock", "unix socket to listen on")
 	fsName := flag.String("layerfs", "auto", "filesystem backend: auto|overlay|copy")
 	runName := flag.String("runner", "auto", "process backend: auto|crun")
+	netName := flag.String("network", "auto", "network backend: auto|nat|host")
 	policy := env.DefaultPolicy()
 	flag.DurationVar(&policy.ExecTimeout, "exec-timeout", policy.ExecTimeout,
 		"default and ceiling for one command; 0 removes the bound")
@@ -37,7 +39,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	run, err := runner.Open(*runName, filepath.Join(*root, "run"))
+	nw, err := network.Open(*netName, filepath.Join(*root, "run"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	run, err := runner.Open(*runName, filepath.Join(*root, "run"), nw)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -21,6 +21,8 @@ description: "starcell の緑の定義。変更を検証済みと言う前と、
 
 overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。`scripts/test-linux.sh` がボリュームのパスを渡す。他の経路で `go test ./...` を叩くとそのテストは黙って skip されるので、skip 数も読む。
 
+`network=nat` のテストも同じ `STARCELL_TEST_ROOT` で分ける。このバックエンドは走ったホストのブリッジと iptables と sysctl を書き換えるので、捨てられるコンテナの中でしか走らせない。
+
 `gofmt -l` は整形されていないファイルを並べても exit 0 を返すので、`test -z` で包む。包まない形は判定にならない。
 
 `GOOS=linux` のビルドは Docker を立てずに `internal/layerfs/overlay_linux.go` と `internal/runner/crun_linux.go` を型検査する経路。macOS では build tag で外れるため、これを抜くと Linux 専用コードが壊れたまま通る。
@@ -35,7 +37,7 @@ overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` �
 
       $ docker info --format '{{.ServerVersion}}'
 
-- コンテナの中の Node と crun はイメージが持つので、ホストに Node は不要。npm install も不要（`sdk/typescript` は依存を持たない）。
+- コンテナの中の Node、crun、`ip`、`iptables` はイメージが持つので、ホストには何も入れない。npm install も不要（`sdk/typescript` は依存を持たない）。
 - 状態をボリュームに置くのは、overlay の upperdir がコンテナの overlay2 上や tmpfs 上では使えないため。
 
 ## スコープ

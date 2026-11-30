@@ -17,6 +17,7 @@ Agent Runtime (TypeScript)        sdk/typescript
 Environment Runtime (Go)          cmd/starcelld
   ├─ internal/env                 Environment / Snapshot のライフサイクル
   ├─ internal/layerfs             CoW ファイルシステム（overlay / copy）
+  ├─ internal/network             コマンドが届く範囲（nat / host）
   ├─ internal/fsroot              環境の root から出られないファイル操作
   └─ internal/runner              プロセス実行（crun）
 ```
@@ -39,6 +40,8 @@ Environment Runtime (Go)          cmd/starcelld
 | `layerfs=overlay` | 既定。OverlayFS で lower を共有する |
 | `layerfs=copy` | lower を upper にコピーする。状態ディレクトリが overlay の upperdir になれないファイルシステム（tmpfs など）向け |
 | `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups、capability 制限、seccomp |
+| `network=nat` | 既定。コマンドごとに network namespace を作り、ブリッジ `starcell0` 経由で NAT する。`ip` と `iptables` を PATH に要求する |
+| `network=host` | ホストの network namespace を共有する。ホストの loopback とポートを環境に渡す |
 
 `starcelld` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。
 
@@ -47,7 +50,7 @@ Environment Runtime (Go)          cmd/starcelld
 `GET /v1/info` の `isolation` が、その構成で実際に効いているものを返す。
 
 - 環境の root はホストの root。user namespace は使っていないので、ホストの root と同じ uid で動く。device node を作られるとホストのディスクに届くため、`CAP_MKNOD` は渡していない。
-- ネットワークは host namespace を共有する。環境ごとの独立した localhost は無い。
+- コマンドは自分の network namespace で走る。localhost はそのコマンドだけのもので、ホストのサービスには届かず、ポートを他の環境と争わない。外向きの通信はブリッジ経由で NAT する。ブリッジのポートは isolated なので、環境同士も互いに届かない。名前解決だけはホストの resolver に転送する（`/etc/resolv.conf` を bind で渡すので、環境の状態と snapshot には残らない）。
 - seccomp は deny リスト。入れ子の user namespace（`clone`/`unshare` の `CLONE_NEWUSER`）と、capability では止まらないカーネル機能（`bpf`、`perf_event_open`、`userfaultfd`、`io_uring`、鍵管理、モジュール操作）を EPERM で落とす。
 - ファイル API のパスは `openat2(RESOLVE_IN_ROOT)` で解決する。環境の中で作った `/etc/passwd` へのシンボリックリンクも、環境の中の `/etc/passwd` として解決される。
 - exec の stdout と stderr は 1 MiB で打ち切り、`truncated` で知らせる。
@@ -65,6 +68,7 @@ Environment Runtime (Go)          cmd/starcelld
 |---|---|---|
 | `-exec-timeout` | 5m | 1 コマンドの既定値と上限。リクエストの `timeoutMs` はこれより短くしかできない |
 | `-transfer-timeout` | 5m | 1 ファイル転送の期限。読まなくなったクライアントが環境を持ち続けるのを防ぐ |
+| `-network` | auto | `nat` はコマンドごとに network namespace。`host` はホストと共有する選択 |
 | `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
 | メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める。cgroup はコマンドごと |
 | CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
@@ -133,8 +137,12 @@ go test ./...            # Manager とパス解決。overlay と crun を使う�
 
 実装済みは、環境のライフサイクル、CoW によるスナップショットと複製、コマンド実行、ファイル API。
 
-未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、user namespace、Btrfs サブボリューム、ディスククォータとディスク I/O 制限、Nomad のジョブ定義。
+未実装: PTY、ポート公開のリバースプロキシ、egress プロキシ（行先の許可制）、user namespace、Btrfs サブボリューム、ディスククォータとディスク I/O 制限、Nomad のジョブ定義。
+
+コマンドは終わるとプロセスも namespace も無くなるので、環境の中で立てたサーバはその exec の間しか生きていない。外から届かせるにはプロセスの永続化が先に必要。
 
 ディスクは環境ごとに制限していないので、1 つの環境が書き込みでパーティションを埋めると他の環境も書けなくなる。スナップショットの取得は upper のコピーで、reflink は使っていない（複製は CoW）。
+
+network namespace は 1 コマンドあたりのコストを乗せる。`/bin/echo` の往復を 10 回平均で測ると `network=host` の 6.9ms に対して `network=nat` が 16.3ms（Docker Desktop / arm64）。
 
 `overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64（cgroups v1）で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
