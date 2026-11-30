@@ -89,6 +89,26 @@ func TestOutputIsCapped(t *testing.T) {
 	}
 }
 
+// A device node would be the shortest way out of an environment that runs as
+// the host's root, and overlay still has to let a lower-layer file be removed.
+func TestDeviceNodesAreDeniedAndRemovalStillWorks(t *testing.T) {
+	run := crun(t)
+	root := rootfs(t)
+	if err := os.WriteFile(filepath.Join(root, "victim"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := runner.Spec{ID: "env-mknod", Root: root, Limits: runner.Limits{MaxPIDs: 64}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", "rm /victim && echo removed; mknod /disk b 8 0 || echo denied"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "removed\ndenied\n" {
+		t.Fatalf("stdout = %q (stderr %q), want the removal to work and mknod to fail", res.Stdout, res.Stderr)
+	}
+}
+
 // The absolute CPU cap has to reach the cgroup, which the container sees
 // through its own cgroup namespace.
 func TestCPUPercentReachesTheCgroup(t *testing.T) {

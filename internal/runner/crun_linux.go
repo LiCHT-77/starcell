@@ -180,10 +180,14 @@ func resources(l Limits) map[string]any {
 	return out
 }
 
+// Without a user namespace the environment runs as the host's root, so a device
+// node it could create would read the host's disks. The kernel writes overlay
+// whiteouts with the mounter's credentials, not the task's, so removing a file
+// that only exists in a lower layer does not need CAP_MKNOD either.
 func capabilities() map[string]any {
 	set := []string{
 		"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
-		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD",
+		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
 	}
 	return map[string]any{"bounding": set, "effective": set, "permitted": set}
 }
