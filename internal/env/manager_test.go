@@ -60,7 +60,9 @@ func newManagerWithPolicy(t *testing.T, run runner.Runner, policy env.Policy) (*
 	return newManagerWithFS(t, layerfs.Copy{}, run, policy)
 }
 
-func newManagerWithFS(t *testing.T, fs layerfs.FS, run runner.Runner, policy env.Policy) (*env.Manager, string) {
+// newRoot seeds a state directory with one image, which is all an environment
+// needs to exist.
+func newRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
@@ -70,6 +72,12 @@ func newManagerWithFS(t *testing.T, fs layerfs.FS, run runner.Runner, policy env
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return root
+}
+
+func newManagerWithFS(t *testing.T, fs layerfs.FS, run runner.Runner, policy env.Policy) (*env.Manager, string) {
+	t.Helper()
+	root := newRoot(t)
 	m, err := env.NewManager(root, fs, run, policy)
 	if err != nil {
 		t.Fatal(err)

@@ -17,17 +17,22 @@ import (
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
-var ErrInUse = errors.New("in use")
+var (
+	ErrInUse   = errors.New("in use")
+	ErrNoSpace = errors.New("insufficient storage")
+)
 
 // Policy is what the daemon enforces on every environment, whatever the request
 // asks for. ExecTimeout is both the default and the ceiling for one command,
 // TransferTimeout bounds one file transfer, Limits fills what a create request
-// leaves out, and MaxCommands bounds how many commands run at once across every
-// environment.
+// leaves out, MaxCommands bounds how many commands run at once across every
+// environment, and DiskReserve is the free space on the state filesystem that
+// no environment is allowed to spend.
 type Policy struct {
 	ExecTimeout     time.Duration
 	TransferTimeout time.Duration
 	MaxCommands     int
+	DiskReserve     int64
 	Limits          runner.Limits
 }
 
@@ -36,6 +41,7 @@ func DefaultPolicy() Policy {
 		ExecTimeout:     5 * time.Minute,
 		TransferTimeout: 5 * time.Minute,
 		MaxCommands:     128,
+		DiskReserve:     2 << 30,
 		Limits: runner.Limits{
 			MemoryBytes: 2 << 30,
 			CPUShares:   1024,
@@ -119,6 +125,9 @@ func (m *Manager) Create(image string, limits runner.Limits) (Environment, error
 	if _, err := os.Stat(filepath.Join(m.root, "images", image)); err != nil {
 		return Environment{}, fmt.Errorf("%w: image %q", ErrNotFound, image)
 	}
+	if err := m.space(); err != nil {
+		return Environment{}, err
+	}
 	e, err := m.record(image, "", []string{filepath.Join("images", image)}, limits)
 	if err != nil {
 		return Environment{}, err
@@ -127,6 +136,9 @@ func (m *Manager) Create(image string, limits runner.Limits) (Environment, error
 }
 
 func (m *Manager) Clone(snapshotID string, limits runner.Limits) (Environment, error) {
+	if err := m.space(); err != nil {
+		return Environment{}, err
+	}
 	m.refs.Lock()
 	snap, err := m.Snapshot(snapshotID)
 	if err != nil {
@@ -222,6 +234,11 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 		return runner.Result{}, err
 	}
 	defer done()
+	if err := m.space(); err != nil {
+		return runner.Result{}, err
+	}
+	ctx, watch := m.watchSpace(ctx)
+	defer watch.stop()
 	if m.slots != nil {
 		select {
 		case m.slots <- struct{}{}:
@@ -246,11 +263,16 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 			"TERM": "xterm-256color",
 		}
 	}
-	return m.run.Run(ctx, runner.Spec{
+	res, err := m.run.Run(ctx, runner.Spec{
 		ID:     e.ID,
 		Root:   root,
 		Limits: e.Limits.OrDefault(m.policy.Limits),
 	}, cmd)
+	if watch.breached.Load() {
+		return runner.Result{}, fmt.Errorf("%w: the command was stopped before it spent the reserve on %s",
+			ErrNoSpace, m.root)
+	}
+	return res, err
 }
 
 func (m *Manager) Capture(id string) (Snapshot, error) {
@@ -388,6 +410,9 @@ func (m *Manager) Open(id, guest string) (*File, error) {
 }
 
 func (m *Manager) WriteFile(id, guest string, content io.Reader) error {
+	if err := m.space(); err != nil {
+		return err
+	}
 	root, release, err := m.useID(id)
 	if err != nil {
 		return err

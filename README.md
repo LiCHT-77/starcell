@@ -60,7 +60,7 @@ Environment Runtime (Go)          cmd/starcelld
 
 ## 暴走した環境を止める
 
-エージェントが終わらないコマンドを走らせても、環境は外から破棄できる。`DELETE /v1/environments/{id}` はその環境で走っているコマンドを中断してから片付けるので、コマンドの終了を待たない。
+エージェントが終わらないコマンドを走らせても、環境は外から破棄できる。`DELETE /v1/environments/{id}` はその環境で走っているコマンドを中断してから片付けるので、コマンドの終了を待たない。書き込みでディスクを埋めるコマンドは、空きが `-disk-reserve` を割った時点で止める。
 
 コマンドと環境には、リクエストが指定しなくても上限が付く。`starcelld` のフラグが既定値であり同時に上限でもある。
 
@@ -69,6 +69,7 @@ Environment Runtime (Go)          cmd/starcelld
 | `-exec-timeout` | 5m | 1 コマンドの既定値と上限。リクエストの `timeoutMs` はこれより短くしかできない |
 | `-transfer-timeout` | 5m | 1 ファイル転送の期限。読まなくなったクライアントが環境を持ち続けるのを防ぐ |
 | `-network` | auto | `nat` はコマンドごとに network namespace。`host` はホストと共有する選択 |
+| `-disk-reserve` | 2 GiB | 状態ファイルシステムに残す空き。切ったら書く操作は 507 で断る |
 | `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
 | メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める。cgroup はコマンドごと |
 | CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
@@ -141,7 +142,7 @@ go test ./...            # Manager とパス解決。overlay と crun を使う�
 
 コマンドは終わるとプロセスも namespace も無くなるので、環境の中で立てたサーバはその exec の間しか生きていない。外から届かせるにはプロセスの永続化が先に必要。
 
-ディスクは環境ごとに制限していないので、1 つの環境が書き込みでパーティションを埋めると他の環境も書けなくなる。スナップショットの取得は upper のコピーで、reflink は使っていない（複製は CoW）。
+ディスクは環境ごとに制限していない。代わりに全体の空きを見て、`-disk-reserve` を割ると書く操作を断り、走っているコマンドを止める。読み出しと破棄は断らない。環境ごとの上限には project quota が必要で、`<root>` のファイルシステムをそのつもりで用意する前提になるため入れていない。スナップショットの取得は upper のコピーで、reflink は使っていない（複製は CoW）。
 
 network namespace は 1 コマンドあたりのコストを乗せる。`/bin/echo` の往復を 10 回平均で測ると `network=host` の 6.9ms に対して `network=nat` が 16.3ms（Docker Desktop / arm64）。
 

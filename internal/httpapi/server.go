@@ -224,6 +224,8 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
 	case errors.Is(err, env.ErrInUse):
 		writeError(w, http.StatusConflict, "in_use", err.Error())
+	case errors.Is(err, env.ErrNoSpace), errors.Is(err, syscall.ENOSPC):
+		writeError(w, http.StatusInsufficientStorage, "no_space", err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusGatewayTimeout, "timeout", err.Error())
 	case errors.Is(err, context.Canceled):
