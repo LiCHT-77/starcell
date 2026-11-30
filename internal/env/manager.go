@@ -21,8 +21,8 @@ var ErrInUse = errors.New("in use")
 
 // Policy is what the daemon enforces on every environment, whatever the request
 // asks for. ExecTimeout is both the default and the ceiling for one command,
-// and Limits fills what a create request leaves out.
-// MaxCommands bounds how many commands run at once across every environment.
+// Limits fills what a create request leaves out, and MaxCommands bounds how
+// many commands run at once across every environment.
 type Policy struct {
 	ExecTimeout time.Duration
 	MaxCommands int

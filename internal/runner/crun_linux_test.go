@@ -109,21 +109,24 @@ func TestDeviceNodesAreDeniedAndRemovalStillWorks(t *testing.T) {
 	}
 }
 
-// The absolute CPU cap has to reach the cgroup, which the container sees
-// through its own cgroup namespace.
+// The absolute CPU cap has to reach the cgroup, which the environment sees
+// through its own cgroup namespace. The quota is written the same way under
+// cgroups v1 and v2, under different names.
 func TestCPUPercentReachesTheCgroup(t *testing.T) {
 	run := crun(t)
 	spec := runner.Spec{ID: "env-cpu", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64, CPUPercent: 50}}
 	res, err := run.Run(context.Background(), spec, runner.Command{
-		Argv: []string{"/bin/cat", "/sys/fs/cgroup/cpu.max"},
+		Argv: []string{"/bin/sh", "-c", cgroupQuota},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(res.Stdout) != "50000 100000" {
-		t.Fatalf("cpu.max = %q (stderr %q), want half a core", res.Stdout, res.Stderr)
+	if !strings.HasPrefix(res.Stdout, "50000") {
+		t.Fatalf("cpu quota = %q (stderr %q), want half a core", res.Stdout, res.Stderr)
 	}
 }
+
+const cgroupQuota = "cat /sys/fs/cgroup/cpu.max 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us"
 
 // The seccomp filter denies a nested user namespace, which would otherwise hand
 // back the capabilities the container does not have.

@@ -37,7 +37,7 @@ Environment Runtime (Go)          cmd/starcelld
 |---|---|
 | `layerfs=overlay` | 既定。OverlayFS で lower を共有する |
 | `layerfs=copy` | lower を upper にコピーする。状態ディレクトリが overlay の upperdir になれないファイルシステム（tmpfs など）向け |
-| `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups v2、capability 制限、seccomp |
+| `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups、capability 制限、seccomp |
 
 `starcelld` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。
 
@@ -45,14 +45,30 @@ Environment Runtime (Go)          cmd/starcelld
 
 `GET /v1/info` の `isolation` が、その構成で実際に効いているものを返す。
 
-- 環境の root はホストの root。user namespace は使っていないので、ホストの root と同じ uid で動く。
+- 環境の root はホストの root。user namespace は使っていないので、ホストの root と同じ uid で動く。device node を作られるとホストのディスクに届くため、`CAP_MKNOD` は渡していない。
 - ネットワークは host namespace を共有する。環境ごとの独立した localhost は無い。
 - seccomp は deny リスト。入れ子の user namespace（`clone`/`unshare` の `CLONE_NEWUSER`）と、capability では止まらないカーネル機能（`bpf`、`perf_event_open`、`userfaultfd`、`io_uring`、鍵管理、モジュール操作）を EPERM で落とす。
 - ファイル API のパスは `openat2(RESOLVE_IN_ROOT)` で解決する。環境の中で作った `/etc/passwd` へのシンボリックリンクも、環境の中の `/etc/passwd` として解決される。
 - exec の stdout と stderr は 1 MiB で打ち切り、`truncated` で知らせる。
-- ファイル API は 1 回 64 MiB まで。読み書きは starcelld のメモリを通るので、超えるものは 413 で断る。
+- ファイル API が開くのは通常ファイルだけ。環境の中で作った FIFO や device を読もうとすると 400 で断る。64 MiB を超えるファイルは 413 で断り、それ以下は starcelld のメモリに溜めずにソケットへ流す。
 
 信頼できないコードを環境の中で動かす前提なら、ホストの root を取られた時の影響範囲を別に用意すること（専用ホスト、VM）。
+
+## 暴走した環境を止める
+
+エージェントが終わらないコマンドを走らせても、環境は外から破棄できる。`DELETE /v1/environments/{id}` はその環境で走っているコマンドを中断してから片付けるので、コマンドの終了を待たない。
+
+コマンドと環境には、リクエストが指定しなくても上限が付く。`starcelld` のフラグが既定値であり同時に上限でもある。
+
+| | 既定 | |
+|---|---|---|
+| `-exec-timeout` | 5m | 1 コマンドの既定値と上限。リクエストの `timeoutMs` はこれより短くしかできない |
+| `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
+| メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める |
+| CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
+| プロセス数 | 512 | |
+
+`limits` を省略した環境が上限なしになることはない。環境ごとに変えるなら作成時に `limits` を渡す。
 
 ## 使う
 
@@ -74,7 +90,7 @@ import { StarcellClient, createEnvironmentTools } from "@starcell/environment";
 const client = new StarcellClient({ socketPath: "/run/starcell/starcelld.sock" });
 const env = await client.create({
   image: "ubuntu-dev",
-  limits: { memoryBytes: 2 * 1024 ** 3, cpuShares: 1024, maxPids: 256 },
+  limits: { memoryBytes: 2 * 1024 ** 3, cpuShares: 1024, cpuPercent: 400, maxPids: 256 },
 });
 
 await env.exec("apt-get install -y redis", { cwd: "/root", timeoutMs: 600_000 });
@@ -109,12 +125,14 @@ go test ./...            # Manager とパス解決。overlay と crun を使う�
 
 `spec/tla/Starcell.tla` は Manager の並行実行（環境ごとのガード、マウントの参照カウント、`env.json` と `snapshot.json` の参照関係）の TLA+ 仕様で、cfg 1 つが不変条件 1 つに対応する。ホストに java が無ければ `scripts/check-tla.sh` は TLC を Docker で走らせる。`tla2tools.jar` は同梱していないので、初回は script が出すコマンドで取得する。
 
-`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。overlay を使うテストは upperdir を置ける場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。統合テストは busybox の rootfs を image にして `starcelld` を起動し、namespace、`maxPids` の強制、環境から出られないファイル操作、タイムアウトを確認する。
+`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。overlay を使うテストは upperdir を置ける場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。統合テストは busybox の rootfs を image にして `starcelld` を起動し、namespace、`maxPids` と CPU 上限の強制、環境から出られないファイル操作、タイムアウト、暴走したコマンドの中断を確認する。
 
 ## 現状の範囲
 
 実装済みは、環境のライフサイクル、CoW によるスナップショットと複製、コマンド実行、ファイル API。
 
-未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、user namespace、Btrfs サブボリューム、ディスククォータ、Nomad のジョブ定義。
+未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、user namespace、Btrfs サブボリューム、ディスククォータとディスク I/O 制限、Nomad のジョブ定義。
 
-`overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64 で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
+ディスクは環境ごとに制限していないので、1 つの環境が書き込みでパーティションを埋めると他の環境も書けなくなる。スナップショットの取得は upper のコピーで、reflink は使っていない（複製は CoW）。
+
+`overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64（cgroups v1）で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。

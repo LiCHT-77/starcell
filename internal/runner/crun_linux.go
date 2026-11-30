@@ -150,6 +150,10 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 				"options": []string{"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}},
 			{"destination": "/sys", "type": "sysfs", "source": "sysfs",
 				"options": []string{"nosuid", "noexec", "nodev", "ro"}},
+			// Read-only, so a build tool can size itself to the limits it runs under
+			// without being able to change them.
+			{"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+				"options": []string{"nosuid", "noexec", "nodev", "relatime", "ro"}},
 			{"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
 				"options": []string{"nosuid", "nodev", "mode=1777"}},
 		},

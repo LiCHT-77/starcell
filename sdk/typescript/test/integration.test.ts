@@ -234,6 +234,36 @@ test("an exec that outlives its timeout is reported as one", async () => {
   await env.destroy();
 });
 
+test("a runaway command does not keep its environment alive", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const running = env.exec({ argv: ["/bin/sleep", "600"], timeoutMs: 600_000 }).then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  await new Promise((r) => setTimeout(r, 300));
+
+  const started = Date.now();
+  await env.destroy();
+  assert.ok(Date.now() - started < 15_000, "destroy waited for the command");
+  assert.ok((await running) instanceof StarcellError, "the command was not stopped");
+  assert.ok(!(await client.list()).some((e) => e.id === env.id));
+});
+
+test("an environment created without limits still gets the daemon's", async () => {
+  const env = await client.create({ image: "base" });
+  assert.deepEqual(env.record.limits, {
+    memoryBytes: 2 * 1024 ** 3,
+    cpuShares: 1024,
+    cpuPercent: 200,
+    maxPids: 512,
+  });
+  const quota = await env.exec(
+    "cat /sys/fs/cgroup/cpu.max 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+  );
+  assert.match(quota.stdout, /^200000/, `the absolute CPU cap did not reach the cgroup: ${quota.stderr}`);
+  await env.destroy();
+});
+
 test("a snapshot is deletable once nothing clones it", async () => {
   const env = await client.create({ image: "base", limits: { maxPids: 64 } });
   const snapshot = await env.snapshot();
