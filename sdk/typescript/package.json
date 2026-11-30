@@ -1,0 +1,18 @@
+{
+  "name": "@asterism/environment",
+  "version": "0.1.0",
+  "description": "Client for the asterism environment runtime: agent harnesses run here, commands run in the environment.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "test": "node --test test"
+  }
+}
