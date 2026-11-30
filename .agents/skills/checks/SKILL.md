@@ -1,6 +1,6 @@
 ---
 name: checks
-description: "asterism の緑の定義。変更を検証済みと言う前と、最初の編集前に読む。go vet / go test / Linux クロスビルド / sdk の統合テストの走らせ方と、避ける経路。"
+description: "asterism の緑の定義。変更を検証済みと言う前と、最初の編集前に読む。go vet / go test / Linux クロスビルド / Docker 内での crun 統合テストの走らせ方と、避ける経路。"
 ---
 
 # Checks
@@ -13,36 +13,38 @@ description: "asterism の緑の定義。変更を検証済みと言う前と、
     $ go vet ./...
     $ go test ./...
     $ GOOS=linux GOARCH=amd64 go build ./...
+    $ ./scripts/test-linux.sh
 
-`sdk/typescript` で:
+実測: vet 0.3s、go test 0.7s（キャッシュ無し）、クロスビルド 0.5s、test-linux.sh 7.2s（イメージキャッシュあり。初回の build は apt と node の取得で数分）。
 
-    $ node --test test
-
-全部で 3 秒以内（実測: vet 0.3s、go test 0.7s（キャッシュ無し）、クロスビルド 0.5s、node --test 1.2s）。
+`scripts/test-linux.sh` が本物のバックエンド（overlay + crun）を通す唯一の経路。privileged な Linux コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。ホストの `go test ./...` はランナーを記録用のフェイクに差し替えているので、これを欠かすと crun と overlay を一切検証しないまま通る。
 
 `gofmt -l` は整形されていないファイルを並べても exit 0 を返すので、`test -z` で包む。包まない形は判定にならない。
 
-`GOOS=linux` のビルドは `internal/layerfs/overlay_linux.go` と `internal/runner/crun_linux.go` を型検査する唯一の経路。macOS では build tag で外れるため、これを抜くと Linux 専用コードが壊れたまま通る。
+`GOOS=linux` のビルドは Docker を立てずに `internal/layerfs/overlay_linux.go` と `internal/runner/crun_linux.go` を型検査する経路。macOS では build tag で外れるため、これを抜くと Linux 専用コードが壊れたまま通る。
 
 ## 前提
 
-- Go 1.23 以上と Node 22.6 以上。Node は型注釈の除去で `.ts` を直接実行するため、それ未満では `node --test test` が構文エラーになる。
+- Go 1.23 以上。
 
       $ go version
-      $ node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=6)?0:1)'
 
-- `node --test test` は内部で `go build -o <tmp>/asterismd ./cmd/asterismd` を実行し、`os.tmpdir()` に Unix socket を作る。Go が PATH に無い環境と、tmpdir が書けない環境では走らない。
-- npm install は不要。`sdk/typescript` は依存を持たない。
+- Docker が起動していること。`test-linux.sh` は privileged コンテナと `asterism-test-state` ボリュームを使う。
+
+      $ docker info --format '{{.ServerVersion}}'
+
+- コンテナの中の Node と crun はイメージが持つので、ホストに Node は不要。npm install も不要（`sdk/typescript` は依存を持たない）。
+- 状態をボリュームに置くのは、overlay の upperdir がコンテナの overlay2 上や tmpfs 上では使えないため。
 
 ## スコープ
 
-絞らない。全体で 3 秒なので、変更ファイルの算出より全部走らせる方が速く、判定も単純になる。
+絞らない。全体で 10 秒弱なので、変更ファイルの算出より全部走らせる方が速く、判定も単純になる。
 
 ## 避ける経路
 
-- `npm test`（= `node --test test`）は使わない。同じ内容だが、`sdk/typescript` 以外から叩くと失敗するため、どこで走らせるかが曖昧になる。
-- TypeScript の型検査は入れていない。`tsc` を入れるには npm install が必要で、オフラインでは走らない。型はエディタと `node --test` の実行時エラーまでしか見ていない。
-- Linux 実機での `overlay` と `crun` の動作確認は、このコマンド列に含まれない。クロスビルドが通っても実行できたことにはならない。
+- ホストで `cd sdk/typescript && node --test test/*.test.ts` を直接叩かない。macOS には crun と busybox が無く、`asterismd` も起動しない。`scripts/test-linux.sh` 経由だけ。
+- TypeScript の型検査は入れていない。`tsc` を入れるには npm install が必要で、オフラインでは走らない。型はエディタと統合テストの実行時エラーまでしか見ていない。
+- `--privileged` を外した構成は検証していない。overlay の mount と cgroup の書き込みに権限が必要。
 
 ## 落ちたとき
 

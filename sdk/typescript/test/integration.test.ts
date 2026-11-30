@@ -9,15 +9,29 @@ import { fileURLToPath } from "node:url";
 import { AsterismClient, AsterismError, createEnvironmentTools } from "../src/index.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "asterism-it-"));
-const socketPath = path.join(os.tmpdir(), `asterism-${process.pid}.sock`);
+const stateRoot = fs.mkdtempSync(
+  path.join(process.env.ASTERISM_TEST_ROOT ?? os.tmpdir(), "asterism-it-"),
+);
+const socketPath = path.join(stateRoot, "asterismd.sock");
 const client = new AsterismClient({ socketPath });
+
+// The image is a busybox rootfs: the environment runs its own /bin/sh, not the host's.
+function writeBusyboxImage(image: string): void {
+  for (const dir of ["bin", "proc", "dev", "sys", "tmp", "root", "workspace"]) {
+    fs.mkdirSync(path.join(image, dir), { recursive: true });
+  }
+  fs.copyFileSync("/bin/busybox", path.join(image, "bin", "busybox"));
+  fs.chmodSync(path.join(image, "bin", "busybox"), 0o755);
+  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id"]) {
+    fs.symlinkSync("busybox", path.join(image, "bin", applet));
+  }
+  fs.writeFileSync(path.join(image, "workspace", "README"), "from image\n");
+}
 
 let daemon: ReturnType<typeof spawn>;
 
 before(async () => {
-  fs.mkdirSync(path.join(stateRoot, "images", "base", "workspace"), { recursive: true });
-  fs.writeFileSync(path.join(stateRoot, "images", "base", "workspace", "README"), "from image\n");
+  writeBusyboxImage(path.join(stateRoot, "images", "base"));
 
   const binary = path.join(stateRoot, "asterismd");
   const build = spawnSync("go", ["build", "-o", binary, "./cmd/asterismd"], {
@@ -26,11 +40,9 @@ before(async () => {
   });
   assert.equal(build.status, 0, build.stderr);
 
-  daemon = spawn(
-    binary,
-    ["-root", stateRoot, "-socket", socketPath, "-layerfs", "copy", "-runner", "exec"],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  daemon = spawn(binary, ["-root", stateRoot, "-socket", socketPath], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   const deadline = Date.now() + 10_000;
   while (!fs.existsSync(socketPath)) {
     if (Date.now() > deadline || daemon.exitCode !== null) {
@@ -48,11 +60,34 @@ after(() => {
 
 test("info reports the active backends", async () => {
   assert.deepEqual(await client.info(), {
-    layerfs: "copy",
-    runner: "exec",
-    isolated: false,
+    layerfs: "overlay",
+    runner: "crun",
+    isolated: true,
     images: ["base"],
   });
+});
+
+test("commands run isolated inside the environment", async () => {
+  const env = await client.create({ image: "base", limits: { memoryBytes: 1 << 30, maxPids: 128 } });
+
+  const where = await env.exec("pwd && echo $$ && hostname", { cwd: "/workspace" });
+  assert.equal(where.exitCode, 0);
+  assert.deepEqual(where.stdout.split("\n"), ["/workspace", "1", env.id, ""]);
+  await env.destroy();
+});
+
+test("the pid limit stops a runaway environment", async () => {
+  const command = "echo $(echo nested)";
+  const limited = await client.create({ image: "base", limits: { maxPids: 1 } });
+  const roomy = await client.create({ image: "base", limits: { maxPids: 128 } });
+
+  assert.deepEqual(await roomy.exec(command), { exitCode: 0, stdout: "nested\n", stderr: "" });
+  const blocked = await limited.exec(command);
+  assert.notEqual(blocked.exitCode, 0);
+  assert.match(blocked.stderr, /can't fork|Resource temporarily unavailable/);
+
+  await limited.destroy();
+  await roomy.destroy();
 });
 
 test("an environment is seeded from its image and runs commands", async () => {
@@ -88,7 +123,7 @@ test("agent tools execute against the environment", async () => {
   });
   assert.equal(await byName.get("read")!.execute({ path: "/workspace/main.sh" }), "echo v2\n");
   assert.equal(
-    await byName.get("bash")!.execute({ command: "sh main.sh", cwd: "/workspace" }),
+    await byName.get("bash")!.execute({ command: "sh /workspace/main.sh" }),
     "v2\n",
   );
   assert.match(await byName.get("bash")!.execute({ command: "exit 3" }), /^exit 3/);
@@ -101,7 +136,7 @@ test("agent tools execute against the environment", async () => {
 
 test("a fork keeps the snapshot state and diverges from its parent", async () => {
   const parent = await client.create({ image: "base" });
-  await parent.exec("echo installed > tool.txt", { cwd: "/workspace" });
+  await parent.exec("echo installed > /workspace/tool.txt");
 
   const fork = await parent.fork();
   assert.equal(await fork.files.read("/workspace/tool.txt"), "installed\n");

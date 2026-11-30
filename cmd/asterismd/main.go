@@ -28,11 +28,11 @@ func main() {
 
 	fs, err := layerfs.Open(*fsName)
 	if err != nil {
-		log.Fatalf("layerfs: %v", err)
+		log.Fatal(err)
 	}
 	run, err := runner.Open(*runName)
 	if err != nil {
-		log.Fatalf("runner: %v", err)
+		log.Fatal(err)
 	}
 	manager, err := env.NewManager(*root, fs, run)
 	if err != nil {

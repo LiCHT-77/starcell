@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"path/filepath"
-	"strings"
 )
 
 // Limits is the per-environment resource budget enforced by the runner.
@@ -47,8 +45,6 @@ func Open(name string) (Runner, error) {
 	switch name {
 	case "", "auto":
 		return defaultRunner()
-	case "exec":
-		return Exec{}, nil
 	case "crun":
 		return openCrun()
 	}
@@ -72,17 +68,4 @@ func envSlice(m map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-// guestPath maps an absolute path inside the environment to a host path under root.
-func guestPath(root, p string) (string, error) {
-	if p == "" {
-		p = "/"
-	}
-	clean := filepath.Join("/", filepath.Clean(p))
-	host := filepath.Join(root, clean)
-	if host != root && !strings.HasPrefix(host, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("runner: path %q escapes the environment", p)
-	}
-	return host, nil
 }

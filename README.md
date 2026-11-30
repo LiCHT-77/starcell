@@ -32,18 +32,17 @@ Environment Runtime (Go)          cmd/asterismd
 
 ## バックエンド
 
-| | 用途 | 隔離 |
-|---|---|---|
-| `layerfs=overlay` | Linux、OverlayFS で lower を共有 | - |
-| `layerfs=copy` | 他プラットフォーム、lower を upper にコピー | - |
-| `runner=crun` | Linux、OCI 設定を生成して `crun run` | pid/ipc/uts/mount/cgroup namespace, cgroups v2, capability 制限 |
-| `runner=exec` | 開発機用。環境ディレクトリを cwd にして子プロセスを起動 | なし |
+| | 用途 |
+|---|---|
+| `layerfs=overlay` | 既定。OverlayFS で lower を共有する |
+| `layerfs=copy` | lower を upper にコピーする。状態ディレクトリが overlay の upperdir になれないファイルシステム（tmpfs など）向け |
+| `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups v2、capability 制限 |
 
-`auto` は Linux で `overlay` + `crun`、それ以外で `copy` + `exec` を選ぶ。`exec` は隔離しないので、信頼できないコードを動かす場所では使わない。`GET /v1/info` の `isolated` で現在の構成が分かる。
+`asterismd` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。`GET /v1/info` の `isolated` で現在の構成が分かる。
 
 ## 使う
 
-image は rootfs のディレクトリ。OCI イメージから作る例:
+image は rootfs のディレクトリ。環境は自分の `/bin/sh` を使うので、シェルと必要なライブラリが入っていること。OCI イメージから作る例:
 
 ```sh
 mkdir -p /var/lib/asterism/images/ubuntu-dev
@@ -88,9 +87,11 @@ await env.destroy();
 ## 検証
 
 ```sh
-go test ./...
-cd sdk/typescript && node --test test   # asterismd を起動して API を通す
+go test ./...            # Manager の振る舞い。ランナーは記録用のフェイク
+./scripts/test-linux.sh  # Docker 内で overlay + crun の実物に対して通す
 ```
+
+`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。統合テストは busybox の rootfs を image にして `asterismd` を起動し、`pwd` と `$$` と `hostname` で namespace を、`maxPids` で cgroups v2 の強制を確認する。
 
 ## 現状の範囲
 
@@ -98,4 +99,4 @@ cd sdk/typescript && node --test test   # asterismd を起動して API を通�
 
 未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、Btrfs サブボリューム、ディスククォータ、Nomad のジョブ定義。`crun` バックエンドは host network のまま動くため、環境ごとの独立した localhost はまだ無い。
 
-`overlay` と `crun` のバックエンドは Linux 専用で、現時点では macOS 上でのクロスコンパイル確認までしかしていない（Linux 実機での動作は未検証）。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
+`overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64 で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。

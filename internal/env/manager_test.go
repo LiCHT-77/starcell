@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/LiCHT-77/asterism/internal/env"
@@ -13,7 +12,25 @@ import (
 	"github.com/LiCHT-77/asterism/internal/runner"
 )
 
-func newManager(t *testing.T) (*env.Manager, string) {
+// The real runner needs Linux and crun, which scripts/test-linux.sh covers end
+// to end. These tests pin the manager's own behaviour, so they record what the
+// runner was handed instead of running anything.
+type recordingRunner struct {
+	spec runner.Spec
+	cmd  runner.Command
+}
+
+func (*recordingRunner) Name() string { return "recording" }
+
+func (*recordingRunner) Isolated() bool { return false }
+
+func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Command) (runner.Result, error) {
+	r.spec = spec
+	r.cmd = cmd
+	return runner.Result{ExitCode: 0, Stdout: "ok\n"}, nil
+}
+
+func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
@@ -23,15 +40,16 @@ func newManager(t *testing.T) (*env.Manager, string) {
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m, err := env.NewManager(root, layerfs.Copy{}, runner.Exec{})
+	run := &recordingRunner{}
+	m, err := env.NewManager(root, layerfs.Copy{}, run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, root
+	return m, run, root
 }
 
 func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
-	m, _ := newManager(t)
+	m, _, _ := newManager(t)
 	a, err := m.Create("base", runner.Limits{})
 	if err != nil {
 		t.Fatal(err)
@@ -51,26 +69,40 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 	}
 }
 
-func TestExecRunsInEnvironmentAndSnapshotForks(t *testing.T) {
-	m, _ := newManager(t)
+func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
+	m, run, root := newManager(t)
+	limits := runner.Limits{MemoryBytes: 1 << 30, CPUWeight: 100, MaxPIDs: 128}
+	e, err := m.Create("base", limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "ok\n" {
+		t.Fatalf("result not returned: %+v", res)
+	}
+	if want := filepath.Join(root, "environments", e.ID, "upper"); run.spec.Root != want {
+		t.Fatalf("root = %q, want %q", run.spec.Root, want)
+	}
+	if run.spec.ID != e.ID || run.spec.Limits != limits {
+		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, limits)
+	}
+	if run.cmd.Cwd != "/workspace" || run.cmd.Env["HOME"] != "/root" {
+		t.Fatalf("command = %+v", run.cmd)
+	}
+}
+
+func TestSnapshotForksTheWritableLayer(t *testing.T) {
+	m, _, _ := newManager(t)
 	e, err := m.Create("base", runner.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := m.Exec(context.Background(), e.ID, runner.Command{
-		Argv: []string{"/bin/sh", "-c", "echo installed > tool.txt && pwd"},
-		Cwd:  "/workspace",
-	})
-	if err != nil {
+	if err := m.WriteFile(e.ID, "/workspace/tool.txt", []byte("installed\n")); err != nil {
 		t.Fatal(err)
 	}
-	if res.ExitCode != 0 {
-		t.Fatalf("exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-	if !strings.HasSuffix(strings.TrimSpace(res.Stdout), filepath.Join("environments", e.ID, "upper", "workspace")) {
-		t.Fatalf("unexpected cwd: %q", res.Stdout)
-	}
-
 	snap, err := m.Capture(e.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +126,7 @@ func TestExecRunsInEnvironmentAndSnapshotForks(t *testing.T) {
 }
 
 func TestFilePathsCannotEscape(t *testing.T) {
-	m, _ := newManager(t)
+	m, _, _ := newManager(t)
 	e, err := m.Create("base", runner.Limits{})
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +140,7 @@ func TestFilePathsCannotEscape(t *testing.T) {
 }
 
 func TestDestroyRemovesState(t *testing.T) {
-	m, root := newManager(t)
+	m, _, root := newManager(t)
 	e, err := m.Create("base", runner.Limits{})
 	if err != nil {
 		t.Fatal(err)
