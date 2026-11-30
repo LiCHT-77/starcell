@@ -22,7 +22,7 @@ function writeBusyboxImage(image: string): void {
   }
   fs.copyFileSync("/bin/busybox", path.join(image, "bin", "busybox"));
   fs.chmodSync(path.join(image, "bin", "busybox"), 0o755);
-  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm"]) {
+  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm", "dd"]) {
     fs.symlinkSync("busybox", path.join(image, "bin", applet));
   }
   fs.writeFileSync(path.join(image, "workspace", "README"), "from image\n");
@@ -173,6 +173,26 @@ test("a symlink made inside the environment does not reach the host", async () =
 
   const listed = (await env.files.list("/workspace/root")).map((e) => e.name);
   assert.ok(listed.includes("workspace"), `a link to / left the environment: ${listed}`);
+  await env.destroy();
+});
+
+test("a file past the cap is refused instead of loaded into the runtime", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const made = await env.exec("dd if=/dev/zero of=/workspace/big bs=1M seek=65 count=0");
+  assert.equal(made.exitCode, 0, made.stderr);
+
+  const error = await env.files.read("/workspace/big").then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(error?.code, "too_large");
+  assert.equal(error?.status, 413);
+
+  const rejected = await env.files.write("/workspace/written", "x".repeat((64 << 20) + 1)).then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(rejected?.code, "too_large");
   await env.destroy();
 });
 

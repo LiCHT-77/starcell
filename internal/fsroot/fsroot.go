@@ -9,7 +9,12 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 )
+
+// MaxFileBytes caps one file operation, because the whole file is held in
+// memory before it reaches the caller.
+const MaxFileBytes = 64 << 20
 
 func ReadFile(root, guest string) ([]byte, error) {
 	f, err := open(root, guest, os.O_RDONLY, 0)
@@ -17,7 +22,16 @@ func ReadFile(root, guest string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	// Reads one byte past the cap rather than trusting a stat, which reports zero
+	// for a /proc entry.
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxFileBytes {
+		return nil, &os.PathError{Op: "read", Path: guest, Err: syscall.EFBIG}
+	}
+	return data, nil
 }
 
 func WriteFile(root, guest string, data []byte) error {

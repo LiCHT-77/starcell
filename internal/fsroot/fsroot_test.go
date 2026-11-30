@@ -1,8 +1,10 @@
 package fsroot_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/LiCHT-77/starcell/internal/fsroot"
@@ -39,6 +41,35 @@ func TestOperationsOnOrdinaryPaths(t *testing.T) {
 	}
 	if _, err := fsroot.ReadFile(root, "/workspace/deep/app.ts"); !os.IsNotExist(err) {
 		t.Fatalf("still readable after remove: %v", err)
+	}
+}
+
+// A process in the environment can grow a file past anything the caller is
+// willing to hold in memory.
+func TestReadStopsAtTheCap(t *testing.T) {
+	root, _ := newRoot(t)
+	sparse := func(size int64) {
+		f, err := os.Create(filepath.Join(root, "workspace", "big"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sparse(fsroot.MaxFileBytes)
+	got, err := fsroot.ReadFile(root, "/workspace/big")
+	if err != nil || len(got) != fsroot.MaxFileBytes {
+		t.Fatalf("at the cap: %d bytes %v", len(got), err)
+	}
+
+	sparse(fsroot.MaxFileBytes + 1)
+	if _, err := fsroot.ReadFile(root, "/workspace/big"); !errors.Is(err, syscall.EFBIG) {
+		t.Fatalf("one byte over the cap: %v", err)
 	}
 }
 
