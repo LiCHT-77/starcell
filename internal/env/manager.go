@@ -204,7 +204,9 @@ func (m *Manager) Destroy(id string) error {
 }
 
 // Exec runs one command. timeout bounds it; zero asks for the policy's own, and
-// a longer one is clamped to it, so no request leaves a command unbounded.
+// a longer one is clamped to it, so no request leaves a command unbounded. The
+// limits are resolved here too, so metadata written before the policy existed
+// does not run uncapped.
 func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeout time.Duration) (runner.Result, error) {
 	defer m.shared(id)()
 	ctx, done, err := m.command(ctx, id, timeout)
@@ -236,7 +238,11 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeo
 			"TERM": "xterm-256color",
 		}
 	}
-	return m.run.Run(ctx, runner.Spec{ID: e.ID, Root: root, Limits: e.Limits}, cmd)
+	return m.run.Run(ctx, runner.Spec{
+		ID:     e.ID,
+		Root:   root,
+		Limits: e.Limits.OrDefault(m.policy.Limits),
+	}, cmd)
 }
 
 func (m *Manager) Capture(id string) (Snapshot, error) {

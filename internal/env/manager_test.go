@@ -115,6 +115,36 @@ func TestCreateFillsTheLimitsTheRequestLeftOut(t *testing.T) {
 	if asked.Limits != want {
 		t.Fatalf("limits = %+v, want %+v", asked.Limits, want)
 	}
+	negative, err := m.Create("base", runner.Limits{MemoryBytes: -1, CPUShares: -1, CPUPercent: -1, MaxPIDs: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if negative.Limits != policy.Limits {
+		t.Fatalf("limits = %+v, want %+v", negative.Limits, policy.Limits)
+	}
+}
+
+// Metadata written before the policy existed carries no limits at all, and the
+// command it runs still has to be capped.
+func TestExecCapsAnEnvironmentWhoseMetadataHasNoLimits(t *testing.T) {
+	policy := env.Policy{Limits: runner.Limits{MemoryBytes: 1 << 30, CPUShares: 512, CPUPercent: 150, MaxPIDs: 256}}
+	run := &recordingRunner{}
+	m, root := newManagerWithPolicy(t, run, policy)
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := `{"id":"` + e.ID + `","image":"base","lower":["images/base"],"limits":{},"createdAt":"2026-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(root, "environments", e.ID, "env.json"), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"true"}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if run.spec.Limits != policy.Limits {
+		t.Fatalf("limits = %+v, want %+v", run.spec.Limits, policy.Limits)
+	}
 }
 
 func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {

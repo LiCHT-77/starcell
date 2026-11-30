@@ -8,9 +8,9 @@ import (
 	"strings"
 )
 
-// Limits is the per-environment resource budget enforced by the runner.
+// Limits is the resource budget the runner enforces on one command.
 // CPUPercent is an absolute cap in percent of one core, where CPUShares only
-// weighs an environment against the others competing for the CPU.
+// weighs a command against the others competing for the CPU.
 type Limits struct {
 	MemoryBytes int64 `json:"memoryBytes,omitempty"`
 	CPUShares   int   `json:"cpuShares,omitempty"`
@@ -19,18 +19,19 @@ type Limits struct {
 }
 
 // OrDefault fills the limits a request left out, so an environment created
-// without any is still capped.
+// without any is still capped. A value the runner cannot enforce, which is any
+// value that is not positive, counts as left out.
 func (l Limits) OrDefault(d Limits) Limits {
-	if l.MemoryBytes == 0 {
+	if l.MemoryBytes <= 0 {
 		l.MemoryBytes = d.MemoryBytes
 	}
-	if l.CPUShares == 0 {
+	if l.CPUShares <= 0 {
 		l.CPUShares = d.CPUShares
 	}
-	if l.CPUPercent == 0 {
+	if l.CPUPercent <= 0 {
 		l.CPUPercent = d.CPUPercent
 	}
-	if l.MaxPIDs == 0 {
+	if l.MaxPIDs <= 0 {
 		l.MaxPIDs = d.MaxPIDs
 	}
 	return l
