@@ -33,6 +33,8 @@ func main() {
 		"deadline for one file transfer; 0 removes the bound")
 	flag.IntVar(&policy.MaxCommands, "max-commands", policy.MaxCommands,
 		"commands running at once across every environment; 0 removes the bound")
+	flag.Int64Var(&policy.DiskReserve, "disk-reserve", policy.DiskReserve,
+		"free bytes on the state filesystem no environment may spend; 0 removes the bound")
 	flag.Parse()
 
 	fs, err := layerfs.Open(*fsName)
