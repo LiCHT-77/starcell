@@ -22,7 +22,7 @@ function writeBusyboxImage(image: string): void {
   }
   fs.copyFileSync("/bin/busybox", path.join(image, "bin", "busybox"));
   fs.chmodSync(path.join(image, "bin", "busybox"), 0o755);
-  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id"]) {
+  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm"]) {
     fs.symlinkSync("busybox", path.join(image, "bin", applet));
   }
   fs.writeFileSync(path.join(image, "workspace", "README"), "from image\n");
@@ -149,6 +149,48 @@ test("a fork keeps the snapshot state and diverges from its parent", async () =>
   assert.ok(ids.includes(parent.id) && ids.includes(fork.id));
   await fork.destroy();
   await parent.destroy();
+});
+
+test("a symlink made inside the environment does not reach the host", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const marker = path.join(stateRoot, "host-secret");
+  fs.writeFileSync(marker, "host\n");
+
+  await env.exec(`ln -s ${marker} /workspace/link && ln -s / /workspace/root`);
+  await assert.rejects(env.files.read("/workspace/link"), StarcellError);
+  await env.files.remove("/workspace/link");
+  assert.equal(fs.readFileSync(marker, "utf8"), "host\n");
+
+  const listed = (await env.files.list("/workspace/root")).map((e) => e.name);
+  assert.ok(listed.includes("workspace"), `a link to / left the environment: ${listed}`);
+  await env.destroy();
+});
+
+test("a file deleted before the snapshot stays deleted in the fork", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  await env.exec("rm /workspace/README");
+  const fork = await env.fork();
+  await assert.rejects(fork.files.read("/workspace/README"), StarcellError);
+  assert.equal((await fork.exec("ls /workspace")).stdout, "");
+  await fork.destroy();
+  await env.destroy();
+});
+
+test("a snapshot is deletable once nothing clones it", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const snapshot = await env.snapshot();
+  const clone = await client.restore(snapshot.id);
+  const inUse = await client.deleteSnapshot(snapshot.id).then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(inUse?.code, "in_use");
+
+  await clone.destroy();
+  await client.deleteSnapshot(snapshot.id);
+  const left = (await client.snapshots()).snapshots.map((s) => s.id);
+  assert.ok(!left.includes(snapshot.id), `the snapshot survived: ${left}`);
+  await env.destroy();
 });
 
 test("paths outside the environment are rejected", async () => {

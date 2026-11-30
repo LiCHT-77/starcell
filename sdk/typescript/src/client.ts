@@ -148,6 +148,10 @@ export class StarcellClient {
     return this.json("GET", "/v1/snapshots");
   }
 
+  async deleteSnapshot(snapshotId: string): Promise<void> {
+    await this.raw("DELETE", `/v1/snapshots/${encodeURIComponent(snapshotId)}`);
+  }
+
   async restore(snapshotId: string, limits?: Limits): Promise<Environment> {
     const record = await this.json<EnvironmentRecord>(
       "POST",

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"syscall"
 
 	"github.com/LiCHT-77/starcell/internal/env"
 	"github.com/LiCHT-77/starcell/internal/runner"
@@ -111,6 +112,14 @@ func Handler(m *env.Manager) http.Handler {
 		ok(w, http.StatusOK, map[string]any{"snapshots": list})
 	})
 
+	mux.HandleFunc("DELETE /v1/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := m.DeleteSnapshot(r.PathValue("id")); err != nil {
+			fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("POST /v1/snapshots/{id}/clone", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Limits runner.Limits `json:"limits"`
@@ -191,8 +200,10 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, env.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, env.ErrInvalid):
+	case errors.Is(err, env.ErrInvalid), errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENOTDIR):
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+	case errors.Is(err, env.ErrInUse):
+		writeError(w, http.StatusConflict, "in_use", err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 	}

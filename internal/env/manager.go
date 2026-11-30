@@ -6,20 +6,24 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/LiCHT-77/starcell/internal/fsroot"
 	"github.com/LiCHT-77/starcell/internal/layerfs"
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
+
+var ErrInUse = errors.New("in use")
 
 type Manager struct {
 	root string
 	fs   layerfs.FS
 	run  runner.Runner
 	mu   sync.Mutex
+	open map[string]int
 }
 
 func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error) {
@@ -32,7 +36,7 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error)
 			return nil, err
 		}
 	}
-	return &Manager{root: abs, fs: fs, run: run}, nil
+	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}}, nil
 }
 
 func (m *Manager) Backends() (fs string, run string, isolated bool) {
@@ -72,8 +76,6 @@ func (m *Manager) Clone(snapshotID string, limits runner.Limits) (Environment, e
 }
 
 func (m *Manager) create(image, parent string, lower []string, limits runner.Limits) (Environment, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	e := Environment{
 		ID:        newID("env"),
 		Image:     image,
@@ -85,10 +87,12 @@ func (m *Manager) create(image, parent string, lower []string, limits runner.Lim
 	if err := writeJSON(m.metaPath(e.ID), e); err != nil {
 		return Environment{}, err
 	}
-	if _, err := m.fs.Materialize(m.layers(e)); err != nil {
+	_, release, err := m.use(e)
+	if err != nil {
 		os.RemoveAll(m.envDir(e.ID))
 		return Environment{}, err
 	}
+	release()
 	return e, nil
 }
 
@@ -130,6 +134,7 @@ func (m *Manager) Destroy(id string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.open, id)
 	if err := m.fs.Release(m.layers(e)); err != nil {
 		return err
 	}
@@ -141,10 +146,11 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command) (runn
 	if err != nil {
 		return runner.Result{}, err
 	}
-	root, err := m.fs.Materialize(m.layers(e))
+	root, release, err := m.use(e)
 	if err != nil {
 		return runner.Result{}, err
 	}
+	defer release()
 	if cmd.Env == nil {
 		cmd.Env = map[string]string{
 			"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -160,8 +166,11 @@ func (m *Manager) Capture(id string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	_, release, err := m.use(e)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer release()
 	s := Snapshot{
 		ID:            newID("snap"),
 		EnvironmentID: e.ID,
@@ -212,22 +221,23 @@ func (m *Manager) Snapshots() ([]Snapshot, error) {
 	return out, nil
 }
 
-// HostPath resolves a path inside the environment to a host path, rejecting
-// anything that would escape the environment root.
-func (m *Manager) HostPath(id, guest string) (string, error) {
-	e, err := m.Get(id)
+// DeleteSnapshot frees a snapshot's diff unless an environment cloned from it
+// still reads that diff as a lower layer.
+func (m *Manager) DeleteSnapshot(id string) error {
+	s, err := m.Snapshot(id)
 	if err != nil {
-		return "", err
+		return err
 	}
-	root, err := m.fs.Materialize(m.layers(e))
+	environments, err := m.List()
 	if err != nil {
-		return "", err
+		return err
 	}
-	host := filepath.Join(root, filepath.Join("/", filepath.Clean(guest)))
-	if host != root && !strings.HasPrefix(host, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: path %q escapes the environment", ErrInvalid, guest)
+	for _, e := range environments {
+		if slices.Contains(e.Lower, s.Diff) {
+			return fmt.Errorf("%w: snapshot %s is a lower layer of environment %s", ErrInUse, id, e.ID)
+		}
 	}
-	return host, nil
+	return os.RemoveAll(m.snapshotDir(id))
 }
 
 type DirEntry struct {
@@ -239,67 +249,94 @@ type DirEntry struct {
 }
 
 func (m *Manager) ReadFile(id, guest string) ([]byte, error) {
-	host, err := m.HostPath(id, guest)
+	root, release, err := m.useID(id)
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(host)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, guest)
-	}
-	return data, err
+	defer release()
+	data, err := fsroot.ReadFile(root, guest)
+	return data, fileError(guest, err)
 }
 
 func (m *Manager) WriteFile(id, guest string, data []byte) error {
-	host, err := m.HostPath(id, guest)
+	root, release, err := m.useID(id)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(host), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(host, data, 0o644)
+	defer release()
+	return fileError(guest, fsroot.WriteFile(root, guest, data))
 }
 
 func (m *Manager) RemoveFile(id, guest string) error {
-	host, err := m.HostPath(id, guest)
+	root, release, err := m.useID(id)
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(host)
-	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: %s", ErrNotFound, guest)
-	}
-	return err
+	defer release()
+	return fileError(guest, fsroot.RemoveAll(root, guest))
 }
 
 func (m *Manager) ListDir(id, guest string) ([]DirEntry, error) {
-	host, err := m.HostPath(id, guest)
+	root, release, err := m.useID(id)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(host)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, guest)
-	}
+	defer release()
+	entries, err := fsroot.ReadDir(root, guest)
 	if err != nil {
-		return nil, err
+		return nil, fileError(guest, err)
 	}
 	out := make([]DirEntry, 0, len(entries))
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			return nil, err
-		}
+	for _, info := range entries {
 		out = append(out, DirEntry{
-			Name:  entry.Name(),
-			Dir:   entry.IsDir(),
+			Name:  info.Name(),
+			Dir:   info.IsDir(),
 			Size:  info.Size(),
 			Mode:  info.Mode().String(),
 			Mtime: info.ModTime().UTC().Format(time.RFC3339),
 		})
 	}
 	return out, nil
+}
+
+func fileError(guest string, err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, guest)
+	}
+	return err
+}
+
+// use mounts the environment's filesystem for the duration of one operation, so
+// an environment that nothing is running holds no mount.
+func (m *Manager) use(e Environment) (root string, release func(), err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	layers := m.layers(e)
+	root, err = m.fs.Materialize(layers)
+	if err != nil {
+		return "", nil, err
+	}
+	m.open[e.ID]++
+	return root, func() { m.done(e) }, nil
+}
+
+func (m *Manager) useID(id string) (string, func(), error) {
+	e, err := m.Get(id)
+	if err != nil {
+		return "", nil, err
+	}
+	return m.use(e)
+}
+
+func (m *Manager) done(e Environment) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.open[e.ID]--
+	if m.open[e.ID] > 0 {
+		return
+	}
+	delete(m.open, e.ID)
+	m.fs.Release(m.layers(e))
 }
 
 func (m *Manager) envDir(id string) string      { return filepath.Join(m.root, "environments", id) }
