@@ -32,7 +32,7 @@ func rootfs(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, "bin", "busybox"), busybox, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare"} {
+	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare", "cat", "rm", "mknod"} {
 		if err := os.Symlink("busybox", filepath.Join(root, "bin", applet)); err != nil {
 			t.Fatal(err)
 		}
@@ -88,6 +88,45 @@ func TestOutputIsCapped(t *testing.T) {
 		t.Errorf("stdout kept %d bytes", len(res.Stdout))
 	}
 }
+
+// A device node would be the shortest way out of an environment that runs as
+// the host's root, and overlay still has to let a lower-layer file be removed.
+func TestDeviceNodesAreDeniedAndRemovalStillWorks(t *testing.T) {
+	run := crun(t)
+	root := rootfs(t)
+	if err := os.WriteFile(filepath.Join(root, "victim"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := runner.Spec{ID: "env-mknod", Root: root, Limits: runner.Limits{MaxPIDs: 64}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", "rm /victim && echo removed; mknod /disk b 8 0 || echo denied"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "removed\ndenied\n" {
+		t.Fatalf("stdout = %q (stderr %q), want the removal to work and mknod to fail", res.Stdout, res.Stderr)
+	}
+}
+
+// The absolute CPU cap has to reach the cgroup, which the environment sees
+// through its own cgroup namespace. The quota is written the same way under
+// cgroups v1 and v2, under different names.
+func TestCPUPercentReachesTheCgroup(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-cpu", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64, CPUPercent: 50}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", cgroupQuota},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Stdout, "50000") {
+		t.Fatalf("cpu quota = %q (stderr %q), want half a core", res.Stdout, res.Stderr)
+	}
+}
+
+const cgroupQuota = "cat /sys/fs/cgroup/cpu.max 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us"
 
 // The seccomp filter denies a nested user namespace, which would otherwise hand
 // back the capabilities the container does not have.

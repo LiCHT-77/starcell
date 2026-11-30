@@ -22,7 +22,10 @@ function writeBusyboxImage(image: string): void {
   }
   fs.copyFileSync("/bin/busybox", path.join(image, "bin", "busybox"));
   fs.chmodSync(path.join(image, "bin", "busybox"), 0o755);
-  for (const applet of ["sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm", "dd"]) {
+  for (const applet of [
+    "sh", "echo", "cat", "ls", "pwd", "hostname", "sleep", "id", "ln", "rm", "dd",
+    "mkfifo", "mknod",
+  ]) {
     fs.symlinkSync("busybox", path.join(image, "bin", applet));
   }
   fs.writeFileSync(path.join(image, "workspace", "README"), "from image\n");
@@ -196,6 +199,19 @@ test("a file past the cap is refused instead of loaded into the runtime", async 
   await env.destroy();
 });
 
+test("a special file where a file is expected does not block the runtime", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  assert.equal((await env.exec("mkfifo /workspace/pipe")).exitCode, 0);
+
+  const error = await env.files.read("/workspace/pipe").then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(error?.code, "invalid_argument");
+  assert.equal((await env.exec("echo still alive")).stdout, "still alive\n");
+  await env.destroy();
+});
+
 test("a file deleted before the snapshot stays deleted in the fork", async () => {
   const env = await client.create({ image: "base", limits: { maxPids: 64 } });
   await env.exec("rm /workspace/README");
@@ -215,6 +231,36 @@ test("an exec that outlives its timeout is reported as one", async () => {
   );
   assert.equal(error?.code, "timeout");
   assert.ok(Date.now() - started < 15_000, "the command outlived its timeout");
+  await env.destroy();
+});
+
+test("a runaway command does not keep its environment alive", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const running = env.exec({ argv: ["/bin/sleep", "600"], timeoutMs: 600_000 }).then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  await new Promise((r) => setTimeout(r, 300));
+
+  const started = Date.now();
+  await env.destroy();
+  assert.ok(Date.now() - started < 15_000, "destroy waited for the command");
+  assert.ok((await running) instanceof StarcellError, "the command was not stopped");
+  assert.ok(!(await client.list()).some((e) => e.id === env.id));
+});
+
+test("an environment created without limits still gets the daemon's", async () => {
+  const env = await client.create({ image: "base" });
+  assert.deepEqual(env.record.limits, {
+    memoryBytes: 2 * 1024 ** 3,
+    cpuShares: 1024,
+    cpuPercent: 200,
+    maxPids: 512,
+  });
+  const quota = await env.exec(
+    "cat /sys/fs/cgroup/cpu.max 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+  );
+  assert.match(quota.stdout, /^200000/, `the absolute CPU cap did not reach the cgroup: ${quota.stderr}`);
   await env.destroy();
 });
 

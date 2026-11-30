@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,10 +19,37 @@ import (
 
 var ErrInUse = errors.New("in use")
 
+// Policy is what the daemon enforces on every environment, whatever the request
+// asks for. ExecTimeout is both the default and the ceiling for one command,
+// Limits fills what a create request leaves out, and MaxCommands bounds how
+// many commands run at once across every environment.
+type Policy struct {
+	ExecTimeout time.Duration
+	MaxCommands int
+	Limits      runner.Limits
+}
+
+func DefaultPolicy() Policy {
+	return Policy{
+		ExecTimeout: 5 * time.Minute,
+		MaxCommands: 128,
+		Limits: runner.Limits{
+			MemoryBytes: 2 << 30,
+			CPUShares:   1024,
+			CPUPercent:  200,
+			MaxPIDs:     512,
+		},
+	}
+}
+
 type Manager struct {
 	root   string
 	fs     layerfs.FS
 	run    runner.Runner
+	policy Policy
+	// slots bounds the commands running at once, so the host does not carry one
+	// process tree per environment at the same time.
+	slots  chan struct{}
 	mu     sync.Mutex
 	open   map[string]int
 	guards map[string]*guard
@@ -31,11 +59,14 @@ type Manager struct {
 }
 
 type guard struct {
-	rw    sync.RWMutex
-	users int
+	rw       sync.RWMutex
+	users    int
+	closing  bool
+	commands map[int]context.CancelFunc
+	next     int
 }
 
-func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error) {
+func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*Manager, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -45,7 +76,14 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error)
 			return nil, err
 		}
 	}
-	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}, guards: map[string]*guard{}}, nil
+	m := &Manager{
+		root: abs, fs: fs, run: run, policy: policy,
+		open: map[string]int{}, guards: map[string]*guard{},
+	}
+	if policy.MaxCommands > 0 {
+		m.slots = make(chan struct{}, policy.MaxCommands)
+	}
+	return m, nil
 }
 
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
@@ -101,7 +139,7 @@ func (m *Manager) record(image, parent string, lower []string, limits runner.Lim
 		Image:     image,
 		Parent:    parent,
 		Lower:     lower,
-		Limits:    limits,
+		Limits:    limits.OrDefault(m.policy.Limits),
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := writeJSON(m.metaPath(e.ID), e); err != nil {
@@ -152,7 +190,7 @@ func (m *Manager) List() ([]Environment, error) {
 }
 
 func (m *Manager) Destroy(id string) error {
-	defer m.exclusive(id)()
+	defer m.terminal(id)()
 	e, err := m.Get(id)
 	if err != nil {
 		return err
@@ -165,8 +203,23 @@ func (m *Manager) Destroy(id string) error {
 	return os.RemoveAll(m.envDir(id))
 }
 
-func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command) (runner.Result, error) {
+// Exec runs one command. timeout bounds it; zero asks for the policy's own, and
+// a longer one is clamped to it, so no request leaves a command unbounded.
+func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command, timeout time.Duration) (runner.Result, error) {
 	defer m.shared(id)()
+	ctx, done, err := m.command(ctx, id, timeout)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	defer done()
+	if m.slots != nil {
+		select {
+		case m.slots <- struct{}{}:
+			defer func() { <-m.slots }()
+		case <-ctx.Done():
+			return runner.Result{}, ctx.Err()
+		}
+	}
 	e, err := m.Get(id)
 	if err != nil {
 		return runner.Result{}, err
@@ -287,23 +340,43 @@ type DirEntry struct {
 	Mtime string `json:"mtime"`
 }
 
-func (m *Manager) ReadFile(id, guest string) ([]byte, error) {
+// File is one open file in an environment. Closing it releases the mount the
+// environment holds while the file is open.
+type File struct {
+	*os.File
+	Size    int64
+	release func()
+}
+
+func (f *File) Close() error {
+	err := f.File.Close()
+	f.release()
+	return err
+}
+
+// Open hands the caller the file itself, so content moves between the
+// environment and the client without passing through the daemon's memory.
+func (m *Manager) Open(id, guest string) (*File, error) {
 	root, release, err := m.useID(id)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	data, err := fsroot.ReadFile(root, guest)
-	return data, fileError(guest, err)
+	f, size, err := fsroot.Open(root, guest)
+	if err != nil {
+		release()
+		return nil, fileError(guest, err)
+	}
+	return &File{File: f, Size: size, release: release}, nil
 }
 
-func (m *Manager) WriteFile(id, guest string, data []byte) error {
+func (m *Manager) WriteFile(id, guest string, content io.Reader) error {
 	root, release, err := m.useID(id)
 	if err != nil {
 		return err
 	}
 	defer release()
-	return fileError(guest, fsroot.WriteFile(root, guest, data))
+	_, err = fsroot.WriteFile(root, guest, content)
+	return fileError(guest, err)
 }
 
 func (m *Manager) RemoveFile(id, guest string) error {
@@ -374,11 +447,57 @@ func (m *Manager) useID(id string) (string, func(), error) {
 	return root, func() { release(); unguard() }, nil
 }
 
-// An operation that needs both takes the environment guard before m.refs.
-func (m *Manager) shared(id string) func()    { return m.acquire(id, false) }
-func (m *Manager) exclusive(id string) func() { return m.acquire(id, true) }
+// command registers one command under the environment's guard so that a destroy
+// can interrupt it, and refuses to start one in an environment being destroyed.
+// Registering under m.mu is what closes the window between the two.
+func (m *Manager) command(ctx context.Context, id string, timeout time.Duration) (context.Context, func(), error) {
+	if timeout <= 0 || (m.policy.ExecTimeout > 0 && timeout > m.policy.ExecTimeout) {
+		timeout = m.policy.ExecTimeout
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	if timeout > 0 {
+		cancelled, cancel = context.WithTimeout(ctx, timeout)
+	}
+	m.mu.Lock()
+	g := m.guards[id]
+	if g.closing {
+		m.mu.Unlock()
+		cancel()
+		return nil, nil, fmt.Errorf("%w: environment %s", ErrNotFound, id)
+	}
+	if g.commands == nil {
+		g.commands = map[int]context.CancelFunc{}
+	}
+	token := g.next
+	g.next++
+	g.commands[token] = cancel
+	m.mu.Unlock()
+	return cancelled, func() {
+		m.mu.Lock()
+		delete(g.commands, token)
+		m.mu.Unlock()
+		cancel()
+	}, nil
+}
 
-func (m *Manager) acquire(id string, write bool) func() {
+type access int
+
+const (
+	// accessShared admits the operations that run concurrently on one environment.
+	accessShared access = iota
+	// accessExclusive excludes those and waits for the ones already running.
+	accessExclusive
+	// accessTerminal excludes them and interrupts the ones already running, so a
+	// destroy does not wait for a command that never ends.
+	accessTerminal
+)
+
+// An operation that needs both takes the environment guard before m.refs.
+func (m *Manager) shared(id string) func()    { return m.acquire(id, accessShared) }
+func (m *Manager) exclusive(id string) func() { return m.acquire(id, accessExclusive) }
+func (m *Manager) terminal(id string) func()  { return m.acquire(id, accessTerminal) }
+
+func (m *Manager) acquire(id string, want access) func() {
 	m.mu.Lock()
 	g := m.guards[id]
 	if g == nil {
@@ -386,17 +505,27 @@ func (m *Manager) acquire(id string, write bool) func() {
 		m.guards[id] = g
 	}
 	g.users++
+	interrupt := []context.CancelFunc{}
+	if want == accessTerminal {
+		g.closing = true
+		for _, cancel := range g.commands {
+			interrupt = append(interrupt, cancel)
+		}
+	}
 	m.mu.Unlock()
-	if write {
-		g.rw.Lock()
-	} else {
+	for _, cancel := range interrupt {
+		cancel()
+	}
+	if want == accessShared {
 		g.rw.RLock()
+	} else {
+		g.rw.Lock()
 	}
 	return func() {
-		if write {
-			g.rw.Unlock()
-		} else {
+		if want == accessShared {
 			g.rw.RUnlock()
+		} else {
+			g.rw.Unlock()
 		}
 		m.mu.Lock()
 		if g.users--; g.users == 0 {

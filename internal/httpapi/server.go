@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -86,15 +87,9 @@ func Handler(m *env.Manager) http.Handler {
 			fail(w, fmt.Errorf("%w: argv is empty", env.ErrInvalid))
 			return
 		}
-		ctx := r.Context()
-		if body.TimeoutMs > 0 {
-			timed, cancel := context.WithTimeout(ctx, time.Duration(body.TimeoutMs)*time.Millisecond)
-			defer cancel()
-			ctx = timed
-		}
-		result, err := m.Exec(ctx, r.PathValue("id"), runner.Command{
+		result, err := m.Exec(r.Context(), r.PathValue("id"), runner.Command{
 			Argv: body.Argv, Cwd: body.Cwd, Env: body.Env, Stdin: []byte(body.Stdin),
-		})
+		}, time.Duration(body.TimeoutMs)*time.Millisecond)
 		if err != nil {
 			fail(w, err)
 			return
@@ -144,22 +139,20 @@ func Handler(m *env.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/environments/{id}/files", func(w http.ResponseWriter, r *http.Request) {
-		data, err := m.ReadFile(r.PathValue("id"), r.URL.Query().Get("path"))
+		f, err := m.Open(r.PathValue("id"), r.URL.Query().Get("path"))
 		if err != nil {
 			fail(w, err)
 			return
 		}
+		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Write(data)
+		w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
+		io.Copy(w, f)
 	})
 
 	mux.HandleFunc("PUT /v1/environments/{id}/files", func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, fsroot.MaxFileBytes))
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		if err := m.WriteFile(r.PathValue("id"), r.URL.Query().Get("path"), data); err != nil {
+		body := http.MaxBytesReader(w, r.Body, fsroot.MaxFileBytes)
+		if err := m.WriteFile(r.PathValue("id"), r.URL.Query().Get("path"), body); err != nil {
 			fail(w, err)
 			return
 		}
@@ -209,7 +202,8 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, env.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, env.ErrInvalid), errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENOTDIR):
+	case errors.Is(err, env.ErrInvalid), errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENOTDIR),
+		errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENXIO):
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	case errors.Is(err, syscall.EFBIG), errors.As(err, &tooBig):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())

@@ -3,8 +3,10 @@ package env_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LiCHT-77/starcell/internal/env"
@@ -30,6 +32,19 @@ func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Co
 	return runner.Result{ExitCode: 0, Stdout: "ok\n"}, nil
 }
 
+func readFile(m *env.Manager, id, guest string) ([]byte, error) {
+	f, err := m.Open(id, guest)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func writeFile(m *env.Manager, id, guest, content string) error {
+	return m.WriteFile(id, guest, strings.NewReader(content))
+}
+
 func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 	t.Helper()
 	run := &recordingRunner{}
@@ -38,6 +53,10 @@ func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
 }
 
 func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
+	return newManagerWithPolicy(t, run, env.DefaultPolicy())
+}
+
+func newManagerWithPolicy(t *testing.T, run runner.Runner, policy env.Policy) (*env.Manager, string) {
 	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
@@ -47,7 +66,7 @@ func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m, err := env.NewManager(root, layerfs.Copy{}, run)
+	m, err := env.NewManager(root, layerfs.Copy{}, run, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,14 +83,37 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := m.ReadFile(a.ID, "/workspace/README"); err != nil || string(got) != "from image\n" {
+	if got, err := readFile(m, a.ID, "/workspace/README"); err != nil || string(got) != "from image\n" {
 		t.Fatalf("read seeded file: %q %v", got, err)
 	}
-	if err := m.WriteFile(a.ID, "/workspace/only-a.txt", []byte("a\n")); err != nil {
+	if err := writeFile(m, a.ID, "/workspace/only-a.txt", "a\n"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(b.ID, "/workspace/only-a.txt"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, b.ID, "/workspace/only-a.txt"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("environment b sees a's write: %v", err)
+	}
+}
+
+// An environment created without limits still gets the daemon's, so a request
+// that omits them cannot produce an uncapped environment.
+func TestCreateFillsTheLimitsTheRequestLeftOut(t *testing.T) {
+	policy := env.Policy{Limits: runner.Limits{MemoryBytes: 1 << 30, CPUShares: 512, CPUPercent: 150, MaxPIDs: 256}}
+	m, _ := newManagerWithPolicy(t, &recordingRunner{}, policy)
+
+	filled, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled.Limits != policy.Limits {
+		t.Fatalf("limits = %+v, want %+v", filled.Limits, policy.Limits)
+	}
+	asked, err := m.Create("base", runner.Limits{MemoryBytes: 64 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := runner.Limits{MemoryBytes: 64 << 20, CPUShares: 512, CPUPercent: 150, MaxPIDs: 256}
+	if asked.Limits != want {
+		t.Fatalf("limits = %+v, want %+v", asked.Limits, want)
 	}
 }
 
@@ -82,7 +124,7 @@ func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"})
+	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +134,8 @@ func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	if want := filepath.Join(root, "environments", e.ID, "upper"); run.spec.Root != want {
 		t.Fatalf("root = %q, want %q", run.spec.Root, want)
 	}
-	if run.spec.ID != e.ID || run.spec.Limits != limits {
-		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, limits)
+	if run.spec.ID != e.ID || run.spec.Limits != e.Limits {
+		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, e.Limits)
 	}
 	if run.cmd.Cwd != "/workspace" || run.cmd.Env["HOME"] != "/root" {
 		t.Fatalf("command = %+v", run.cmd)
@@ -106,7 +148,7 @@ func TestSnapshotForksTheWritableLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.WriteFile(e.ID, "/workspace/tool.txt", []byte("installed\n")); err != nil {
+	if err := writeFile(m, e.ID, "/workspace/tool.txt", "installed\n"); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := m.Capture(e.ID)
@@ -117,13 +159,13 @@ func TestSnapshotForksTheWritableLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := m.ReadFile(fork.ID, "/workspace/tool.txt"); err != nil || string(got) != "installed\n" {
+	if got, err := readFile(m, fork.ID, "/workspace/tool.txt"); err != nil || string(got) != "installed\n" {
 		t.Fatalf("clone lost snapshot state: %q %v", got, err)
 	}
-	if err := m.WriteFile(fork.ID, "/workspace/after-fork.txt", nil); err != nil {
+	if err := writeFile(m, fork.ID, "/workspace/after-fork.txt", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(e.ID, "/workspace/after-fork.txt"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, e.ID, "/workspace/after-fork.txt"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("fork write leaked to parent: %v", err)
 	}
 	if fork.Parent != snap.ID {
@@ -137,7 +179,7 @@ func TestFilePathsCannotEscape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ReadFile(e.ID, "/../../../etc/hosts"); !errors.Is(err, env.ErrNotFound) {
+	if _, err := readFile(m, e.ID, "/../../../etc/hosts"); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("path escape not confined: %v", err)
 	}
 	if _, err := m.Get("../../etc"); !errors.Is(err, env.ErrInvalid) {

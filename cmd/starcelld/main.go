@@ -24,6 +24,11 @@ func main() {
 	socket := flag.String("socket", "/run/starcell/starcelld.sock", "unix socket to listen on")
 	fsName := flag.String("layerfs", "auto", "filesystem backend: auto|overlay|copy")
 	runName := flag.String("runner", "auto", "process backend: auto|crun")
+	policy := env.DefaultPolicy()
+	flag.DurationVar(&policy.ExecTimeout, "exec-timeout", policy.ExecTimeout,
+		"default and ceiling for one command; 0 removes the bound")
+	flag.IntVar(&policy.MaxCommands, "max-commands", policy.MaxCommands,
+		"commands running at once across every environment; 0 removes the bound")
 	flag.Parse()
 
 	fs, err := layerfs.Open(*fsName)
@@ -34,7 +39,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	manager, err := env.NewManager(*root, fs, run)
+	manager, err := env.NewManager(*root, fs, run, policy)
 	if err != nil {
 		log.Fatalf("manager: %v", err)
 	}

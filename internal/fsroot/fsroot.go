@@ -12,47 +12,61 @@ import (
 	"syscall"
 )
 
-// MaxFileBytes caps one file operation, because the whole file is held in
-// memory before it reaches the caller.
+// MaxFileBytes caps the size of a file the API will hand out or accept.
 const MaxFileBytes = 64 << 20
 
-func ReadFile(root, guest string) ([]byte, error) {
-	f, err := open(root, guest, os.O_RDONLY, 0)
+// Open returns the file at guest for reading, and its size. Only a regular file
+// is opened: a FIFO or a device created inside the environment would otherwise
+// block the daemon or feed it something that is not the file's content.
+func Open(root, guest string) (*os.File, int64, error) {
+	f, err := open(root, guest, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer f.Close()
-	// Reads one byte past the cap rather than trusting a stat, which reports zero
-	// for a /proc entry.
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = &os.PathError{Op: "open", Path: guest, Err: syscall.EINVAL}
+	}
+	if err == nil && info.Size() > MaxFileBytes {
+		err = &os.PathError{Op: "open", Path: guest, Err: syscall.EFBIG}
+	}
 	if err != nil {
-		return nil, err
+		f.Close()
+		return nil, 0, err
 	}
-	if len(data) > MaxFileBytes {
-		return nil, &os.PathError{Op: "read", Path: guest, Err: syscall.EFBIG}
-	}
-	return data, nil
+	return f, info.Size(), nil
 }
 
-func WriteFile(root, guest string, data []byte) error {
+// WriteFile streams r into guest, so the content never sits in the daemon's
+// memory. A stream that fails partway leaves the file partly written, the way a
+// shell redirection does.
+func WriteFile(root, guest string, r io.Reader) (int64, error) {
 	if err := mkdirAll(root, path.Dir(clean(guest)), 0o755); err != nil {
-		return err
+		return 0, err
 	}
-	f, err := open(root, guest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := open(root, guest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := f.Write(data); err != nil {
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
 		f.Close()
-		return err
+		if err != nil {
+			return 0, err
+		}
+		return 0, &os.PathError{Op: "write", Path: guest, Err: syscall.EINVAL}
 	}
-	return f.Close()
+	n, err := io.Copy(f, r)
+	if err != nil {
+		f.Close()
+		return n, err
+	}
+	return n, f.Close()
 }
 
 // ReadDir stats every entry before it returns, because an entry's own stat is
 // only resolvable while the directory is still open.
 func ReadDir(root, guest string) ([]os.FileInfo, error) {
-	f, err := open(root, guest, os.O_RDONLY, 0)
+	f, err := open(root, guest, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}

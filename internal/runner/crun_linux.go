@@ -150,6 +150,10 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 				"options": []string{"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}},
 			{"destination": "/sys", "type": "sysfs", "source": "sysfs",
 				"options": []string{"nosuid", "noexec", "nodev", "ro"}},
+			// Read-only, so a build tool can size itself to the limits it runs under
+			// without being able to change them.
+			{"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+				"options": []string{"nosuid", "noexec", "nodev", "relatime", "ro"}},
 			{"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
 				"options": []string{"nosuid", "nodev", "mode=1777"}},
 		},
@@ -157,13 +161,22 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 	}
 }
 
+const cpuPeriod = 100000
+
 func resources(l Limits) map[string]any {
 	out := map[string]any{}
 	if l.MemoryBytes > 0 {
 		out["memory"] = map[string]any{"limit": l.MemoryBytes}
 	}
-	if l.CPUShares > 0 {
-		out["cpu"] = map[string]any{"shares": l.CPUShares}
+	if cpu := map[string]any{}; l.CPUShares > 0 || l.CPUPercent > 0 {
+		if l.CPUShares > 0 {
+			cpu["shares"] = l.CPUShares
+		}
+		if l.CPUPercent > 0 {
+			cpu["period"] = cpuPeriod
+			cpu["quota"] = l.CPUPercent * cpuPeriod / 100
+		}
+		out["cpu"] = cpu
 	}
 	if l.MaxPIDs > 0 {
 		out["pids"] = map[string]any{"limit": l.MaxPIDs}
@@ -171,10 +184,14 @@ func resources(l Limits) map[string]any {
 	return out
 }
 
+// Without a user namespace the environment runs as the host's root, so a device
+// node it could create would read the host's disks. The kernel writes overlay
+// whiteouts with the mounter's credentials, not the task's, so removing a file
+// that only exists in a lower layer does not need CAP_MKNOD either.
 func capabilities() map[string]any {
 	set := []string{
 		"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
-		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD",
+		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
 	}
 	return map[string]any{"bounding": set, "effective": set, "permitted": set}
 }
