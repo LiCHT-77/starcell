@@ -19,14 +19,14 @@ const maxFileBytes = 64 << 20
 func Handler(m *env.Manager) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/info", func(w http.ResponseWriter, r *http.Request) {
-		fs, run, isolated := m.Backends()
+		fs, run, isolation := m.Backends()
 		images, err := m.Images()
 		if err != nil {
 			fail(w, err)
 			return
 		}
 		ok(w, http.StatusOK, map[string]any{
-			"layerfs": fs, "runner": run, "isolated": isolated, "images": images,
+			"layerfs": fs, "runner": run, "isolation": isolation, "images": images,
 		})
 	})
 

@@ -58,11 +58,16 @@ after(() => {
   fs.rmSync(socketPath, { force: true });
 });
 
-test("info reports the active backends", async () => {
+test("info reports the active backends and what they enforce", async () => {
   assert.deepEqual(await client.info(), {
     layerfs: "overlay",
     runner: "crun",
-    isolated: true,
+    isolation: {
+      namespaces: ["pid", "ipc", "uts", "mount", "cgroup"],
+      network: "host",
+      seccomp: "denylist",
+      userNamespace: false,
+    },
     images: ["base"],
   });
 });

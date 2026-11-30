@@ -39,8 +39,8 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error)
 	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}}, nil
 }
 
-func (m *Manager) Backends() (fs string, run string, isolated bool) {
-	return m.fs.Name(), m.run.Name(), m.run.Isolated()
+func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
+	return m.fs.Name(), m.run.Name(), m.run.Isolation()
 }
 
 func (m *Manager) Images() ([]string, error) {

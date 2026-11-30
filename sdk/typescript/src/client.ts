@@ -2,7 +2,7 @@ import http from "node:http";
 
 export type Limits = {
   memoryBytes?: number;
-  cpuWeight?: number;
+  cpuShares?: number;
   maxPids?: number;
 };
 
@@ -47,10 +47,17 @@ export type DirEntry = {
   mtime: string;
 };
 
+export type Isolation = {
+  namespaces: string[];
+  network: string;
+  seccomp: string;
+  userNamespace: boolean;
+};
+
 export type RuntimeInfo = {
   layerfs: string;
   runner: string;
-  isolated: boolean;
+  isolation: Isolation;
   images: string[];
 };
 

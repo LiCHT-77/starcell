@@ -32,7 +32,7 @@ func rootfs(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, "bin", "busybox"), busybox, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, applet := range []string{"sh", "sleep", "yes", "head"} {
+	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare"} {
 		if err := os.Symlink("busybox", filepath.Join(root, "bin", applet)); err != nil {
 			t.Fatal(err)
 		}
@@ -86,5 +86,24 @@ func TestOutputIsCapped(t *testing.T) {
 	}
 	if len(res.Stdout) > 1<<20 {
 		t.Errorf("stdout kept %d bytes", len(res.Stdout))
+	}
+}
+
+// The seccomp filter denies a nested user namespace, which would otherwise hand
+// back the capabilities the container does not have.
+func TestNestedUserNamespaceIsDenied(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-userns", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/sh", "-c", "echo $(echo forked); unshare -U /bin/echo escaped"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Stdout, "forked\n") {
+		t.Fatalf("an ordinary fork stopped working: %+v", res)
+	}
+	if strings.Contains(res.Stdout, "escaped") {
+		t.Errorf("a nested user namespace was allowed: %+v", res)
 	}
 }

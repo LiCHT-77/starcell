@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -41,7 +42,14 @@ type Crun struct {
 
 func (*Crun) Name() string { return "crun" }
 
-func (*Crun) Isolated() bool { return true }
+func (*Crun) Isolation() Isolation {
+	return Isolation{
+		Namespaces:    []string{"pid", "ipc", "uts", "mount", "cgroup"},
+		Network:       "host",
+		Seccomp:       "denylist",
+		UserNamespace: false,
+	}
+}
 
 func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) {
 	if len(cmd.Argv) == 0 {
@@ -106,6 +114,7 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 		"namespaces":  namespaces,
 		"cgroupsPath": "starcell/" + spec.ID,
 		"resources":   resources(spec.Limits),
+		"seccomp":     seccomp(),
 		"maskedPaths": []string{
 			"/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
 			"/proc/timer_list", "/proc/sched_debug", "/sys/firmware",
@@ -153,8 +162,8 @@ func resources(l Limits) map[string]any {
 	if l.MemoryBytes > 0 {
 		out["memory"] = map[string]any{"limit": l.MemoryBytes}
 	}
-	if l.CPUWeight > 0 {
-		out["cpu"] = map[string]any{"shares": l.CPUWeight}
+	if l.CPUShares > 0 {
+		out["cpu"] = map[string]any{"shares": l.CPUShares}
 	}
 	if l.MaxPIDs > 0 {
 		out["pids"] = map[string]any{"limit": l.MaxPIDs}
@@ -168,6 +177,33 @@ func capabilities() map[string]any {
 		"CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD",
 	}
 	return map[string]any{"bounding": set, "effective": set, "permitted": set}
+}
+
+// seccomp denies what the capability set does not already gate: a nested user
+// namespace would hand the environment back the capabilities taken from it, and
+// the rest is kernel attack surface no development workload needs.
+func seccomp() map[string]any {
+	const cloneNewUser = 0x10000000
+	denied := []string{
+		"add_key", "request_key", "keyctl", "bpf", "perf_event_open", "userfaultfd",
+		"kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module",
+		"open_by_handle_at", "fsopen", "fsconfig", "fsmount", "open_tree", "move_mount",
+		"io_uring_setup", "io_uring_enter", "io_uring_register",
+	}
+	return map[string]any{
+		"defaultAction": "SCMP_ACT_ALLOW",
+		"syscalls": []map[string]any{
+			{"names": denied, "action": "SCMP_ACT_ERRNO", "errnoRet": uint(syscall.EPERM)},
+			// glibc falls back to clone when clone3 reports ENOSYS, and clone
+			// takes its flags where seccomp can read them.
+			{"names": []string{"clone3"}, "action": "SCMP_ACT_ERRNO", "errnoRet": uint(syscall.ENOSYS)},
+			{"names": []string{"clone", "unshare"}, "action": "SCMP_ACT_ERRNO",
+				"errnoRet": uint(syscall.EPERM),
+				"args": []map[string]any{
+					{"index": 0, "value": cloneNewUser, "valueTwo": cloneNewUser, "op": "SCMP_CMP_MASKED_EQ"},
+				}},
+		},
+	}
 }
 
 func randomHex(n int) string {

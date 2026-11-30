@@ -11,7 +11,7 @@ import (
 // Limits is the per-environment resource budget enforced by the runner.
 type Limits struct {
 	MemoryBytes int64 `json:"memoryBytes,omitempty"`
-	CPUWeight   int   `json:"cpuWeight,omitempty"`
+	CPUShares   int   `json:"cpuShares,omitempty"`
 	MaxPIDs     int   `json:"maxPids,omitempty"`
 }
 
@@ -35,10 +35,18 @@ type Result struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// Isolation is what the runner actually enforces, as the daemon reports it.
+type Isolation struct {
+	Namespaces    []string `json:"namespaces"`
+	Network       string   `json:"network"`
+	Seccomp       string   `json:"seccomp"`
+	UserNamespace bool     `json:"userNamespace"`
+}
+
 type Runner interface {
 	Name() string
 	Run(ctx context.Context, spec Spec, cmd Command) (Result, error)
-	Isolated() bool
+	Isolation() Isolation
 }
 
 var ErrUnsupported = errors.New("runner: backend unsupported on this platform")

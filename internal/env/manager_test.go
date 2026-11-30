@@ -22,7 +22,7 @@ type recordingRunner struct {
 
 func (*recordingRunner) Name() string { return "recording" }
 
-func (*recordingRunner) Isolated() bool { return false }
+func (*recordingRunner) Isolation() runner.Isolation { return runner.Isolation{} }
 
 func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Command) (runner.Result, error) {
 	r.spec = spec
@@ -77,7 +77,7 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 
 func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	m, run, root := newManager(t)
-	limits := runner.Limits{MemoryBytes: 1 << 30, CPUWeight: 100, MaxPIDs: 128}
+	limits := runner.Limits{MemoryBytes: 1 << 30, CPUShares: 100, MaxPIDs: 128}
 	e, err := m.Create("base", limits)
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ export {
   type EnvironmentRecord,
   type ExecRequest,
   type ExecResult,
+  type Isolation,
   type Limits,
   type RuntimeInfo,
   type SnapshotRecord,
