@@ -12,6 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
+)
+
+const (
+	maxStreamBytes = 1 << 20
+	killGrace      = 5 * time.Second
 )
 
 func defaultRunner() (Runner, error) { return openCrun() }
@@ -28,17 +34,9 @@ func openCrun() (Runner, error) {
 	return &Crun{Binary: bin, StateDir: state}, nil
 }
 
-// IDMapping maps container ids [0, Size) onto host ids starting at HostID.
-type IDMapping struct {
-	HostID uint32 `json:"hostID"`
-	Size   uint32 `json:"size"`
-}
-
 type Crun struct {
 	Binary   string
 	StateDir string
-	UIDMap   *IDMapping
-	GIDMap   *IDMapping
 }
 
 func (*Crun) Name() string { return "crun" }
@@ -62,16 +60,42 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 		return Result{}, err
 	}
 	id := spec.ID + "-" + randomHex(4)
+	defer c.remove(id)
+
 	proc := exec.CommandContext(ctx, c.Binary, "--root", c.StateDir, "run", "--bundle", bundle, id)
+	proc.Cancel = func() error { return c.crun("kill", "--all", id, "KILL") }
+	proc.WaitDelay = killGrace
+	stdout, stderr := &capped{limit: maxStreamBytes}, &capped{limit: maxStreamBytes}
 	proc.Stdin = bytes.NewReader(cmd.Stdin)
-	var stdout, stderr bytes.Buffer
-	proc.Stdout = &stdout
-	proc.Stderr = &stderr
-	code, err := exitCode(proc.Run())
-	if err != nil {
-		return Result{}, fmt.Errorf("runner: crun run: %w: %s", err, stderr.String())
+	proc.Stdout = stdout
+	proc.Stderr = stderr
+	runErr := proc.Run()
+	if ctx.Err() != nil {
+		return Result{}, fmt.Errorf("runner: %s stopped: %w", id, ctx.Err())
 	}
-	return Result{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+	code, err := exitCode(runErr)
+	if err != nil {
+		return Result{}, fmt.Errorf("runner: crun run: %w: %s", err, stderr)
+	}
+	return Result{
+		ExitCode:  code,
+		Stdout:    stdout.String(),
+		Stderr:    stderr.String(),
+		Truncated: stdout.truncated() || stderr.truncated(),
+	}, nil
+}
+
+// crun run leaves a stopped container in its state dir when it is killed.
+func (c *Crun) remove(id string) {
+	c.crun("delete", "--force", id)
+}
+
+func (c *Crun) crun(args ...string) error {
+	out, err := exec.Command(c.Binary, append([]string{"--root", c.StateDir}, args...)...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("runner: crun %s: %w: %s", args[0], err, out)
+	}
+	return nil
 }
 
 func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
@@ -89,12 +113,6 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 		"readonlyPaths": []string{
 			"/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger",
 		},
-	}
-	if c.UIDMap != nil && c.GIDMap != nil {
-		namespaces = append(namespaces, map[string]any{"type": "user"})
-		linux["namespaces"] = namespaces
-		linux["uidMappings"] = []map[string]any{{"containerID": 0, "hostID": c.UIDMap.HostID, "size": c.UIDMap.Size}}
-		linux["gidMappings"] = []map[string]any{{"containerID": 0, "hostID": c.GIDMap.HostID, "size": c.GIDMap.Size}}
 	}
 	cwd := cmd.Cwd
 	if cwd == "" {

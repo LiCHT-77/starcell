@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"syscall"
+	"time"
 
 	"github.com/LiCHT-77/starcell/internal/env"
 	"github.com/LiCHT-77/starcell/internal/runner"
@@ -72,10 +74,11 @@ func Handler(m *env.Manager) http.Handler {
 
 	mux.HandleFunc("POST /v1/environments/{id}/exec", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Argv  []string          `json:"argv"`
-			Cwd   string            `json:"cwd"`
-			Env   map[string]string `json:"env"`
-			Stdin string            `json:"stdin"`
+			Argv      []string          `json:"argv"`
+			Cwd       string            `json:"cwd"`
+			Env       map[string]string `json:"env"`
+			Stdin     string            `json:"stdin"`
+			TimeoutMs int               `json:"timeoutMs"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -84,7 +87,13 @@ func Handler(m *env.Manager) http.Handler {
 			fail(w, fmt.Errorf("%w: argv is empty", env.ErrInvalid))
 			return
 		}
-		result, err := m.Exec(r.Context(), r.PathValue("id"), runner.Command{
+		ctx := r.Context()
+		if body.TimeoutMs > 0 {
+			timed, cancel := context.WithTimeout(ctx, time.Duration(body.TimeoutMs)*time.Millisecond)
+			defer cancel()
+			ctx = timed
+		}
+		result, err := m.Exec(ctx, r.PathValue("id"), runner.Command{
 			Argv: body.Argv, Cwd: body.Cwd, Env: body.Env, Stdin: []byte(body.Stdin),
 		})
 		if err != nil {
@@ -204,6 +213,10 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	case errors.Is(err, env.ErrInUse):
 		writeError(w, http.StatusConflict, "in_use", err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "timeout", err.Error())
+	case errors.Is(err, context.Canceled):
+		writeError(w, 499, "canceled", err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 	}

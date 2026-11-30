@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 )
 
 // Limits is the per-environment resource budget enforced by the runner.
@@ -28,9 +29,10 @@ type Command struct {
 }
 
 type Result struct {
-	ExitCode int    `json:"exitCode"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
+	ExitCode  int    `json:"exitCode"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated"`
 }
 
 type Runner interface {
@@ -57,6 +59,9 @@ func exitCode(err error) (int, error) {
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
+		if ee.ExitCode() < 0 {
+			return 0, fmt.Errorf("runner: killed by %v", ee.ProcessState)
+		}
 		return ee.ExitCode(), nil
 	}
 	return 0, err
@@ -69,3 +74,23 @@ func envSlice(m map[string]string) []string {
 	}
 	return out
 }
+
+// capped keeps the head of a stream so one noisy command cannot exhaust the
+// daemon's memory.
+type capped struct {
+	limit   int
+	written int
+	buf     strings.Builder
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if room := c.limit - c.buf.Len(); room > 0 {
+		c.buf.Write(p[:min(room, len(p))])
+	}
+	c.written += len(p)
+	return len(p), nil
+}
+
+func (c *capped) String() string { return c.buf.String() }
+
+func (c *capped) truncated() bool { return c.written > c.limit }

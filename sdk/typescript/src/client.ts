@@ -29,12 +29,14 @@ export type ExecRequest = {
   cwd?: string;
   env?: Record<string, string>;
   stdin?: string;
+  timeoutMs?: number;
 };
 
 export type ExecResult = {
   exitCode: number;
   stdout: string;
   stderr: string;
+  truncated: boolean;
 };
 
 export type DirEntry = {
@@ -179,10 +181,13 @@ export class Environment {
     return `/v1/environments/${encodeURIComponent(this.record.id)}`;
   }
 
-  exec(command: string | ExecRequest, options?: { cwd?: string }): Promise<ExecResult> {
+  exec(
+    command: string | ExecRequest,
+    options?: { cwd?: string; timeoutMs?: number },
+  ): Promise<ExecResult> {
     const request: ExecRequest =
       typeof command === "string"
-        ? { argv: ["/bin/sh", "-c", command], cwd: options?.cwd }
+        ? { argv: ["/bin/sh", "-c", command], cwd: options?.cwd, timeoutMs: options?.timeoutMs }
         : command;
     return this.client.json("POST", `${this.base}/exec`, request);
   }

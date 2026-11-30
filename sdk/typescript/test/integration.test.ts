@@ -81,7 +81,12 @@ test("the pid limit stops a runaway environment", async () => {
   const limited = await client.create({ image: "base", limits: { maxPids: 1 } });
   const roomy = await client.create({ image: "base", limits: { maxPids: 128 } });
 
-  assert.deepEqual(await roomy.exec(command), { exitCode: 0, stdout: "nested\n", stderr: "" });
+  assert.deepEqual(await roomy.exec(command), {
+    exitCode: 0,
+    stdout: "nested\n",
+    stderr: "",
+    truncated: false,
+  });
   const blocked = await limited.exec(command);
   assert.notEqual(blocked.exitCode, 0);
   assert.match(blocked.stderr, /can't fork|Resource temporarily unavailable/);
@@ -173,6 +178,18 @@ test("a file deleted before the snapshot stays deleted in the fork", async () =>
   await assert.rejects(fork.files.read("/workspace/README"), StarcellError);
   assert.equal((await fork.exec("ls /workspace")).stdout, "");
   await fork.destroy();
+  await env.destroy();
+});
+
+test("an exec that outlives its timeout is reported as one", async () => {
+  const env = await client.create({ image: "base", limits: { maxPids: 64 } });
+  const started = Date.now();
+  const error = await env.exec({ argv: ["/bin/sleep", "30"], timeoutMs: 300 }).then(
+    () => null,
+    (e: StarcellError) => e,
+  );
+  assert.equal(error?.code, "timeout");
+  assert.ok(Date.now() - started < 15_000, "the command outlived its timeout");
   await env.destroy();
 });
 
