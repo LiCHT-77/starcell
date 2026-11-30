@@ -27,6 +27,8 @@ func main() {
 	policy := env.DefaultPolicy()
 	flag.DurationVar(&policy.ExecTimeout, "exec-timeout", policy.ExecTimeout,
 		"default and ceiling for one command; 0 removes the bound")
+	flag.DurationVar(&policy.TransferTimeout, "transfer-timeout", policy.TransferTimeout,
+		"deadline for one file transfer; 0 removes the bound")
 	flag.IntVar(&policy.MaxCommands, "max-commands", policy.MaxCommands,
 		"commands running at once across every environment; 0 removes the bound")
 	flag.Parse()

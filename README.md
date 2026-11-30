@@ -63,8 +63,9 @@ Environment Runtime (Go)          cmd/starcelld
 | | 既定 | |
 |---|---|---|
 | `-exec-timeout` | 5m | 1 コマンドの既定値と上限。リクエストの `timeoutMs` はこれより短くしかできない |
+| `-transfer-timeout` | 5m | 1 ファイル転送の期限。読まなくなったクライアントが環境を持ち続けるのを防ぐ |
 | `-max-commands` | 128 | 全環境を合わせて同時に走るコマンド数。超えた分は順番を待ち、自分の期限で諦める |
-| メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める |
+| メモリ | 2 GiB | `limits` が省略した分は環境ごとに埋める。cgroup はコマンドごと |
 | CPU | shares 1024 / 200% | `cpuPercent` は 1 コア 100% の絶対上限（cgroup の quota） |
 | プロセス数 | 512 | |
 

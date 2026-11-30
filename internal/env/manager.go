@@ -21,18 +21,21 @@ var ErrInUse = errors.New("in use")
 
 // Policy is what the daemon enforces on every environment, whatever the request
 // asks for. ExecTimeout is both the default and the ceiling for one command,
-// Limits fills what a create request leaves out, and MaxCommands bounds how
-// many commands run at once across every environment.
+// TransferTimeout bounds one file transfer, Limits fills what a create request
+// leaves out, and MaxCommands bounds how many commands run at once across every
+// environment.
 type Policy struct {
-	ExecTimeout time.Duration
-	MaxCommands int
-	Limits      runner.Limits
+	ExecTimeout     time.Duration
+	TransferTimeout time.Duration
+	MaxCommands     int
+	Limits          runner.Limits
 }
 
 func DefaultPolicy() Policy {
 	return Policy{
-		ExecTimeout: 5 * time.Minute,
-		MaxCommands: 128,
+		ExecTimeout:     5 * time.Minute,
+		TransferTimeout: 5 * time.Minute,
+		MaxCommands:     128,
 		Limits: runner.Limits{
 			MemoryBytes: 2 << 30,
 			CPUShares:   1024,
@@ -89,6 +92,11 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner, policy Policy) (*
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
 	return m.fs.Name(), m.run.Name(), m.run.Isolation()
 }
+
+// TransferTimeout is how long a file transfer may hold the environment it reads
+// or writes. A client that stops reading or sending would otherwise hold it,
+// and the mount under it, for as long as its connection lives.
+func (m *Manager) TransferTimeout() time.Duration { return m.policy.TransferTimeout }
 
 func (m *Manager) Images() ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(m.root, "images"))
