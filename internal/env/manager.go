@@ -262,13 +262,17 @@ func (m *Manager) Capture(id string) (Snapshot, error) {
 		ID:            newID("snap"),
 		EnvironmentID: e.ID,
 		Image:         e.Image,
-		Lower:         e.Lower,
+		Lower:         []string{},
 		CreatedAt:     time.Now().UTC(),
 	}
 	s.Diff = filepath.Join("snapshots", s.ID, "diff")
-	if err := m.fs.Capture(m.layers(e), filepath.Join(m.root, s.Diff)); err != nil {
+	complete, err := m.fs.Capture(m.layers(e), filepath.Join(m.root, s.Diff))
+	if err != nil {
 		os.RemoveAll(m.snapshotDir(s.ID))
 		return Snapshot{}, err
+	}
+	if !complete {
+		s.Lower = e.Lower
 	}
 	if err := writeJSON(m.snapshotMetaPath(s.ID), s); err != nil {
 		os.RemoveAll(m.snapshotDir(s.ID))

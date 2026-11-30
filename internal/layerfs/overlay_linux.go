@@ -53,7 +53,7 @@ func (Overlay) Release(l Layers) error {
 	return syscall.Unmount(l.Merged, syscall.MNT_DETACH)
 }
 
-func (Overlay) Capture(l Layers, dst string) error { return CopyTree(l.Upper, dst) }
+func (Overlay) Capture(l Layers, dst string) (bool, error) { return false, CopyTree(l.Upper, dst) }
 
 func isMounted(dir string) (bool, error) {
 	f, err := os.Open("/proc/self/mountinfo")

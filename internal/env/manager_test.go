@@ -57,6 +57,10 @@ func newManagerWith(t *testing.T, run runner.Runner) (*env.Manager, string) {
 }
 
 func newManagerWithPolicy(t *testing.T, run runner.Runner, policy env.Policy) (*env.Manager, string) {
+	return newManagerWithFS(t, layerfs.Copy{}, run, policy)
+}
+
+func newManagerWithFS(t *testing.T, fs layerfs.FS, run runner.Runner, policy env.Policy) (*env.Manager, string) {
 	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "images", "base")
@@ -66,7 +70,7 @@ func newManagerWithPolicy(t *testing.T, run runner.Runner, policy env.Policy) (*
 	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m, err := env.NewManager(root, layerfs.Copy{}, run, policy)
+	m, err := env.NewManager(root, fs, run, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +204,30 @@ func TestSnapshotForksTheWritableLayer(t *testing.T) {
 	}
 	if fork.Parent != snap.ID {
 		t.Fatalf("fork parent = %q, want %q", fork.Parent, snap.ID)
+	}
+}
+
+// A clone has to start from what the environment looked like, deletions
+// included, whatever the backend stores a snapshot as.
+func TestCloneKeepsWhatTheEnvironmentDeleted(t *testing.T) {
+	m, _, _ := newManager(t)
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RemoveFile(e.ID, "/workspace/README"); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.Capture(e.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := m.Clone(snap.ID, runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readFile(m, fork.ID, "/workspace/README"); !errors.Is(err, env.ErrNotFound) {
+		t.Fatalf("the deleted file came back in the clone: %q %v", got, err)
 	}
 }
 

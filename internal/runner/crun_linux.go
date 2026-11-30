@@ -111,7 +111,7 @@ func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
 		{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "cgroup"},
 	}
 	linux := map[string]any{
-		"namespaces":  namespaces,
+		"namespaces": namespaces,
 		// Under the environment, so the commands of one environment are grouped,
 		// but one per command: crun signals and deletes a whole cgroup, which on a
 		// shared one reaches the other commands of the same environment.

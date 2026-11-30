@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LiCHT-77/starcell/internal/env"
+	"github.com/LiCHT-77/starcell/internal/layerfs"
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
@@ -148,8 +149,17 @@ func TestCaptureWaitsForARunningExec(t *testing.T) {
 	}
 }
 
+// diffFS captures a diff rather than a whole tree, which is what makes one
+// snapshot read another as a lower layer. The copy backend does not.
+type diffFS struct{ layerfs.Copy }
+
+func (f diffFS) Capture(l layerfs.Layers, dst string) (bool, error) {
+	_, err := f.Copy.Capture(l, dst)
+	return false, err
+}
+
 func TestDeleteSnapshotKeepsASnapshotAnotherSnapshotReads(t *testing.T) {
-	m, _, _ := newManager(t)
+	m, _ := newManagerWithFS(t, diffFS{}, &recordingRunner{}, env.DefaultPolicy())
 	e, err := m.Create("base", runner.Limits{})
 	if err != nil {
 		t.Fatal(err)

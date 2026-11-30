@@ -21,7 +21,10 @@ type FS interface {
 	Name() string
 	Materialize(Layers) (root string, err error)
 	Release(Layers) error
-	Capture(l Layers, dst string) error
+	// Capture writes the environment's filesystem to dst. complete reports
+	// whether dst on its own reproduces the environment, which decides whether a
+	// clone of it reads the environment's own lower layers underneath.
+	Capture(l Layers, dst string) (complete bool, err error)
 }
 
 var ErrUnsupported = errors.New("layerfs: backend unsupported on this platform")
@@ -63,7 +66,10 @@ func (Copy) Materialize(l Layers) (string, error) {
 
 func (Copy) Release(Layers) error { return nil }
 
-func (Copy) Capture(l Layers, dst string) error { return CopyTree(l.Upper, dst) }
+// The upper layer of this backend is the whole tree rather than a diff, so it
+// carries no whiteout for a file the environment deleted. Reporting it complete
+// is what keeps a clone from reading the deleted file back out of the image.
+func (Copy) Capture(l Layers, dst string) (bool, error) { return true, CopyTree(l.Upper, dst) }
 
 // CopyTree reproduces a layer: what overlay stores in it, including whiteout
 // devices, opaque xattrs, ownership and the full mode bits, not only its files.
