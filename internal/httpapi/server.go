@@ -11,10 +11,9 @@ import (
 	"time"
 
 	"github.com/LiCHT-77/starcell/internal/env"
+	"github.com/LiCHT-77/starcell/internal/fsroot"
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
-
-const maxFileBytes = 64 << 20
 
 func Handler(m *env.Manager) http.Handler {
 	mux := http.NewServeMux()
@@ -155,7 +154,7 @@ func Handler(m *env.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("PUT /v1/environments/{id}/files", func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxFileBytes))
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, fsroot.MaxFileBytes))
 		if err != nil {
 			fail(w, err)
 			return
@@ -206,11 +205,14 @@ func ok(w http.ResponseWriter, status int, v any) {
 }
 
 func fail(w http.ResponseWriter, err error) {
+	var tooBig *http.MaxBytesError
 	switch {
 	case errors.Is(err, env.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, env.ErrInvalid), errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENOTDIR):
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+	case errors.Is(err, syscall.EFBIG), errors.As(err, &tooBig):
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
 	case errors.Is(err, env.ErrInUse):
 		writeError(w, http.StatusConflict, "in_use", err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

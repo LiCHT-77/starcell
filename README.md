@@ -50,6 +50,7 @@ Environment Runtime (Go)          cmd/starcelld
 - seccomp は deny リスト。入れ子の user namespace（`clone`/`unshare` の `CLONE_NEWUSER`）と、capability では止まらないカーネル機能（`bpf`、`perf_event_open`、`userfaultfd`、`io_uring`、鍵管理、モジュール操作）を EPERM で落とす。
 - ファイル API のパスは `openat2(RESOLVE_IN_ROOT)` で解決する。環境の中で作った `/etc/passwd` へのシンボリックリンクも、環境の中の `/etc/passwd` として解決される。
 - exec の stdout と stderr は 1 MiB で打ち切り、`truncated` で知らせる。
+- ファイル API は 1 回 64 MiB まで。読み書きは starcelld のメモリを通るので、超えるものは 413 で断る。
 
 信頼できないコードを環境の中で動かす前提なら、ホストの root を取られた時の影響範囲を別に用意すること（専用ホスト、VM）。
 
