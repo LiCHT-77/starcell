@@ -1,3 +1,5 @@
 /bin/
 .pi/
 node_modules/
+/spec/tla/tla2tools.jar
+/spec/tla/states/
