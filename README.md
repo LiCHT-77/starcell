@@ -103,7 +103,10 @@ await env.destroy();
 ```sh
 go test ./...            # Manager とパス解決。overlay と crun を使うテストは Linux でだけ走る
 ./scripts/test-linux.sh  # Docker 内で overlay + crun の実物に対して通す
+./scripts/check-tla.sh   # spec/tla の不変条件を TLC で検査する
 ```
+
+`spec/tla/Starcell.tla` は Manager の並行実行（環境ごとのガード、マウントの参照カウント、`env.json` と `snapshot.json` の参照関係）の TLA+ 仕様で、cfg 1 つが不変条件 1 つに対応する。ホストに java が無ければ `scripts/check-tla.sh` は TLC を Docker で走らせる。`tla2tools.jar` は同梱していないので、初回は script が出すコマンドで取得する。
 
 `scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。overlay を使うテストは upperdir を置ける場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。統合テストは busybox の rootfs を image にして `starcelld` を起動し、namespace、`maxPids` の強制、環境から出られないファイル操作、タイムアウトを確認する。
 

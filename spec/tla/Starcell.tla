@@ -2,8 +2,11 @@
 (***************************************************************************)
 (* internal/env.Manager の並行実行モデル。                                 *)
 (*                                                                         *)
-(* 1 ステップ = Go 側の 1 つの原子的な区間（m.mu を取る区間、または 1 つの  *)
+(* 1 ステップ = Go 側の 1 つの原子的な区間（ロックを取る区間、または 1 つの *)
 (* ファイルシステム操作）。スレッドは HTTP ハンドラ 1 本に対応する。        *)
+(*                                                                         *)
+(* 環境ごとのガード（shared / exclusive）と m.refs は Manager と同じ順序で  *)
+(* 取る。デッドロックの検査は入れていない（ガード -> refs の一方向のみ）。  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -18,6 +21,11 @@ VARIABLES
   snapLower,  \* snapshot.json の Lower が指すスナップショット
   mounted,    \* merged に overlay が載っている
   open,       \* Manager.open の参照カウント（キー無しは 0）
+  gShared,    \* 環境ごとのガードを共有で持っているスレッド数
+  gExcl,      \* 環境ごとのガードを排他で持っている
+  refsHeld,   \* m.refs を持っている
+  known,      \* 生成要求が返った環境 id。クライアントが名指しできる
+  knownSnap,
   usedEnv,    \* 一度使った id は再利用しない（id はランダム）
   usedSnap,
   pc,         \* スレッドの位置
@@ -27,7 +35,8 @@ VARIABLES
   torn        \* 書き込みの最中に取られたスナップショット
 
 vars == <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower, mounted,
-          open, usedEnv, usedSnap, pc, tEnv, tSnap, tLower, torn>>
+          open, gShared, gExcl, refsHeld, known, knownSnap, usedEnv, usedSnap,
+          pc, tEnv, tSnap, tLower, torn>>
 
 \* idle のスレッドが掴んでいる値は読まれない。状態数を抑えるため固定する。
 NoEnv  == CHOOSE e \in EnvIDs : TRUE
@@ -42,6 +51,11 @@ Init ==
   /\ snapLower = [s \in SnapIDs |-> {}]
   /\ mounted  = [e \in EnvIDs |-> FALSE]
   /\ open     = [e \in EnvIDs |-> 0]
+  /\ gShared  = [e \in EnvIDs |-> 0]
+  /\ gExcl    = [e \in EnvIDs |-> FALSE]
+  /\ refsHeld = FALSE
+  /\ known    = {}
+  /\ knownSnap = {}
   /\ usedEnv  = {}
   /\ usedSnap = {}
   /\ pc       = [t \in Threads |-> "idle"]
@@ -53,7 +67,7 @@ Init ==
 (***************************************************************************)
 (* Manager.use / Manager.done。use は m.mu の下で Materialize して          *)
 (* open[e]++、done は open[e]-- して 0 以下なら Release する。              *)
-(* Overlay.Materialize は upper/work/merged を MkdirAll してから mount する *)
+(* Overlay.Materialize は upper/work/merged を MkdirAll してから mount する  *)
 (* ので、env.json が消えていてもディレクトリは生える。                     *)
 (***************************************************************************)
 Mountable(e) == envLower[e] \subseteq snapDiff
@@ -68,16 +82,39 @@ Done(e) ==
   /\ mounted' = IF open[e] - 1 > 0 THEN mounted ELSE [mounted EXCEPT ![e] = FALSE]
   /\ UNCHANGED envDir
 
+(***************************************************************************)
+(* 環境ごとのガード。読みとコマンドは同時に走り、Destroy と Capture は      *)
+(* それらが終わるのを待つ。                                                *)
+(***************************************************************************)
+TakeShared(e) ==
+  /\ ~gExcl[e]
+  /\ gShared' = [gShared EXCEPT ![e] = @ + 1]
+  /\ UNCHANGED gExcl
+
+DropShared(e) ==
+  /\ gShared' = [gShared EXCEPT ![e] = @ - 1]
+  /\ UNCHANGED gExcl
+
+TakeExcl(e) ==
+  /\ ~gExcl[e]
+  /\ gShared[e] = 0
+  /\ gExcl' = [gExcl EXCEPT ![e] = TRUE]
+  /\ UNCHANGED gShared
+
+DropExcl(e) ==
+  /\ gExcl' = [gExcl EXCEPT ![e] = FALSE]
+  /\ UNCHANGED gShared
+
 Idle(t) ==
-  /\ pc'    = [pc    EXCEPT ![t] = "idle"]
-  /\ tEnv'  = [tEnv  EXCEPT ![t] = NoEnv]
-  /\ tSnap' = [tSnap EXCEPT ![t] = NoSnap]
+  /\ pc'     = [pc     EXCEPT ![t] = "idle"]
+  /\ tEnv'   = [tEnv   EXCEPT ![t] = NoEnv]
+  /\ tSnap'  = [tSnap  EXCEPT ![t] = NoSnap]
   /\ tLower' = [tLower EXCEPT ![t] = {}]
 
 (***************************************************************************)
 (* Manager.Create                                                          *)
 (***************************************************************************)
-CreateStart(t) ==
+CreateWrite(t) ==
   /\ pc[t] = "idle"
   /\ \E e \in EnvIDs \ usedEnv :
        /\ usedEnv'  = usedEnv \cup {e}
@@ -85,145 +122,218 @@ CreateStart(t) ==
        /\ envLower' = [envLower EXCEPT ![e] = {}]
        /\ tEnv'     = [tEnv EXCEPT ![t] = e]
   /\ pc' = [pc EXCEPT ![t] = "create_use"]
-  /\ UNCHANGED <<envDir, snapMeta, snapDiff, snapLower, mounted, open,
-                 usedSnap, tSnap, tLower, torn>>
+  /\ UNCHANGED <<envDir, snapMeta, snapDiff, snapLower, mounted, open, gShared,
+                 gExcl, refsHeld, known, knownSnap, usedSnap, tSnap, tLower,
+                 torn>>
 
 CreateUse(t) ==
   /\ pc[t] = "create_use"
   /\ Use(tEnv[t])
   /\ pc' = [pc EXCEPT ![t] = "create_done"]
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, tEnv, tSnap, tLower, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, gShared,
+                 gExcl, refsHeld, known, knownSnap, usedEnv, usedSnap, tEnv,
+                 tSnap, tLower, torn>>
 
 CreateDone(t) ==
   /\ pc[t] = "create_done"
   /\ Done(tEnv[t])
+  /\ known' = known \cup {tEnv[t]}
   /\ Idle(t)
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, gShared,
+                 gExcl, refsHeld, knownSnap, usedEnv, usedSnap, torn>>
 
 (***************************************************************************)
-(* Exec / ReadFile / WriteFile / ListDir: Get -> use -> 本体 -> release     *)
+(* Exec / ReadFile / WriteFile / ListDir:                                  *)
+(* shared guard -> Get -> use -> 本体 -> release -> guard を返す            *)
 (***************************************************************************)
-OpGet(t) ==
+OpTake(t) ==
   /\ pc[t] = "idle"
-  /\ \E e \in envMeta :
+  /\ \E e \in known :
+       /\ TakeShared(e)
        /\ tEnv' = [tEnv EXCEPT ![t] = e]
-  /\ pc' = [pc EXCEPT ![t] = "op_use"]
+  /\ pc' = [pc EXCEPT ![t] = "op_get"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tSnap, tLower, torn>>
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 tSnap, tLower, torn>>
+
+OpGet(t) ==
+  /\ pc[t] = "op_get"
+  /\ IF tEnv[t] \in envMeta
+       THEN /\ pc' = [pc EXCEPT ![t] = "op_use"]
+            /\ UNCHANGED <<gShared, gExcl, tEnv, tSnap, tLower>>
+       ELSE /\ DropShared(tEnv[t])          \* ErrNotFound
+            /\ Idle(t)
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 torn>>
 
 OpUse(t) ==
   /\ pc[t] = "op_use"
   /\ IF Mountable(tEnv[t])
        THEN /\ Use(tEnv[t])
             /\ pc' = [pc EXCEPT ![t] = "op_run"]
-            /\ UNCHANGED <<tEnv, tSnap, tLower>>
-       ELSE /\ Idle(t)                      \* Materialize が失敗して error
+            /\ UNCHANGED <<gShared, gExcl, tEnv, tSnap, tLower>>
+       ELSE /\ DropShared(tEnv[t])          \* Materialize が失敗して error
+            /\ Idle(t)
             /\ UNCHANGED <<envDir, mounted, open>>
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, refsHeld,
+                 known, knownSnap, usedEnv, usedSnap, torn>>
 
 OpRun(t) ==
   /\ pc[t] = "op_run"
   /\ pc' = [pc EXCEPT ![t] = "op_done"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tEnv, tSnap, tLower, torn>>
+                 mounted, open, gShared, gExcl, refsHeld, known, knownSnap,
+                 usedEnv, usedSnap, tEnv, tSnap, tLower, torn>>
 
 OpDone(t) ==
   /\ pc[t] = "op_done"
   /\ Done(tEnv[t])
+  /\ DropShared(tEnv[t])
   /\ Idle(t)
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, refsHeld,
+                 known, knownSnap, usedEnv, usedSnap, torn>>
 
 (***************************************************************************)
-(* Manager.Destroy: Get したあと m.mu の下で open を消し、Release して      *)
-(* RemoveAll する。参照カウントは見ない。                                  *)
+(* Manager.Destroy: exclusive guard -> Get -> Release -> RemoveAll          *)
 (***************************************************************************)
-DestroyGet(t) ==
+DestroyTake(t) ==
   /\ pc[t] = "idle"
-  /\ \E e \in envMeta : tEnv' = [tEnv EXCEPT ![t] = e]
-  /\ pc' = [pc EXCEPT ![t] = "destroy_run"]
+  /\ \E e \in known :
+       /\ TakeExcl(e)
+       /\ tEnv' = [tEnv EXCEPT ![t] = e]
+  /\ pc' = [pc EXCEPT ![t] = "destroy_get"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tSnap, tLower, torn>>
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 tSnap, tLower, torn>>
+
+DestroyGet(t) ==
+  /\ pc[t] = "destroy_get"
+  /\ IF tEnv[t] \in envMeta
+       THEN /\ pc' = [pc EXCEPT ![t] = "destroy_run"]
+            /\ UNCHANGED <<gShared, gExcl, tEnv, tSnap, tLower>>
+       ELSE /\ DropExcl(tEnv[t])
+            /\ Idle(t)
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 torn>>
 
 DestroyRun(t) ==
   /\ pc[t] = "destroy_run"
   /\ LET e == tEnv[t] IN
-       /\ open'    = [open    EXCEPT ![e] = 0]      \* delete(m.open, id)
        /\ mounted' = [mounted EXCEPT ![e] = FALSE]  \* fs.Release
        /\ envDir'  = [envDir  EXCEPT ![e] = FALSE]  \* os.RemoveAll
        /\ envMeta' = envMeta \ {e}
+       /\ DropExcl(e)
   /\ Idle(t)
-  /\ UNCHANGED <<envLower, snapMeta, snapDiff, snapLower, usedEnv, usedSnap,
-                 torn>>
+  /\ UNCHANGED <<envLower, snapMeta, snapDiff, snapLower, open, refsHeld,
+                 known, knownSnap, usedEnv, usedSnap, torn>>
 
 (***************************************************************************)
-(* Manager.Capture: use -> diff を作る -> snapshot.json -> release          *)
+(* Manager.Capture: exclusive guard -> use -> m.refs -> diff ->            *)
+(* snapshot.json -> release                                                *)
 (***************************************************************************)
-CaptureGet(t) ==
+CaptureTake(t) ==
   /\ pc[t] = "idle"
-  /\ \E e \in envMeta : tEnv' = [tEnv EXCEPT ![t] = e]
-  /\ pc' = [pc EXCEPT ![t] = "capture_use"]
+  /\ \E e \in known :
+       /\ TakeExcl(e)
+       /\ tEnv' = [tEnv EXCEPT ![t] = e]
+  /\ pc' = [pc EXCEPT ![t] = "capture_get"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tSnap, tLower, torn>>
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 tSnap, tLower, torn>>
+
+CaptureGet(t) ==
+  /\ pc[t] = "capture_get"
+  /\ IF tEnv[t] \in envMeta
+       THEN /\ pc' = [pc EXCEPT ![t] = "capture_use"]
+            /\ UNCHANGED <<gShared, gExcl, tEnv, tSnap, tLower>>
+       ELSE /\ DropExcl(tEnv[t])
+            /\ Idle(t)
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 torn>>
 
 CaptureUse(t) ==
   /\ pc[t] = "capture_use"
   /\ IF Mountable(tEnv[t])
        THEN /\ Use(tEnv[t])
-            /\ pc' = [pc EXCEPT ![t] = "capture_copy"]
-            /\ UNCHANGED <<tEnv, tSnap, tLower>>
-       ELSE /\ Idle(t)
+            /\ pc' = [pc EXCEPT ![t] = "capture_refs"]
+            /\ UNCHANGED <<gShared, gExcl, tEnv, tSnap, tLower>>
+       ELSE /\ DropExcl(tEnv[t])
+            /\ Idle(t)
             /\ UNCHANGED <<envDir, mounted, open>>
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, refsHeld,
+                 known, knownSnap, usedEnv, usedSnap, torn>>
+
+CaptureRefs(t) ==
+  /\ pc[t] = "capture_refs"
+  /\ ~refsHeld
+  /\ refsHeld' = TRUE
+  /\ pc' = [pc EXCEPT ![t] = "capture_copy"]
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
+                 usedSnap, tEnv, tSnap, tLower, torn>>
 
 CaptureCopy(t) ==
   /\ pc[t] = "capture_copy"
   /\ LET e == tEnv[t] IN
-     IF envDir[e]
-       THEN \E s \in SnapIDs \ usedSnap :
-              /\ usedSnap'  = usedSnap \cup {s}
-              /\ snapDiff'  = snapDiff \cup {s}
-              /\ snapLower' = [snapLower EXCEPT ![s] = envLower[e]]
-              /\ torn'      = [torn EXCEPT ![s] =
-                                 \E u \in Threads \ {t} :
-                                   pc[u] = "op_run" /\ tEnv[u] = e]
-              /\ tSnap'     = [tSnap EXCEPT ![t] = s]
-              /\ pc'        = [pc EXCEPT ![t] = "capture_meta"]
-              /\ UNCHANGED tEnv
-       ELSE /\ pc' = [pc EXCEPT ![t] = "capture_done"]   \* CopyTree が失敗
-            /\ UNCHANGED <<snapDiff, snapLower, usedSnap, tEnv, tSnap, torn>>
-  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, mounted, open, usedEnv,
-                 tLower>>
+     \E s \in SnapIDs \ usedSnap :
+       /\ usedSnap'  = usedSnap \cup {s}
+       /\ snapDiff'  = snapDiff \cup {s}
+       /\ snapLower' = [snapLower EXCEPT ![s] = envLower[e]]
+       /\ torn'      = [torn EXCEPT ![s] =
+                          \E u \in Threads \ {t} :
+                            pc[u] = "op_run" /\ tEnv[u] = e]
+       /\ tSnap'     = [tSnap EXCEPT ![t] = s]
+  /\ pc' = [pc EXCEPT ![t] = "capture_meta"]
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, mounted, open, gShared,
+                 gExcl, refsHeld, known, knownSnap, usedEnv, tEnv, tLower>>
 
 CaptureMeta(t) ==
   /\ pc[t] = "capture_meta"
   /\ snapMeta' = snapMeta \cup {tSnap[t]}
   /\ pc' = [pc EXCEPT ![t] = "capture_done"]
-  /\ UNCHANGED <<envMeta, envDir, envLower, snapDiff, snapLower, mounted,
-                 open, usedEnv, usedSnap, tEnv, tSnap, tLower, torn>>
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapDiff, snapLower, mounted, open,
+                 gShared, gExcl, refsHeld, known, knownSnap, usedEnv, usedSnap,
+                 tEnv, tSnap, tLower, torn>>
 
 CaptureDone(t) ==
   /\ pc[t] = "capture_done"
   /\ Done(tEnv[t])
+  /\ DropExcl(tEnv[t])
+  /\ refsHeld' = FALSE
+  /\ knownSnap' = knownSnap \cup {tSnap[t]}
   /\ Idle(t)
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, known,
+                 usedEnv, usedSnap, torn>>
 
 (***************************************************************************)
-(* Manager.Clone: snapshot.json を読む -> env.json を書く -> use/release    *)
+(* Manager.Clone: m.refs -> snapshot.json を読む -> env.json を書く ->      *)
+(* refs を返す -> use/release                                              *)
 (***************************************************************************)
-CloneRead(t) ==
+CloneRefs(t) ==
   /\ pc[t] = "idle"
-  /\ \E s \in snapMeta :
-       /\ tSnap'  = [tSnap EXCEPT ![t] = s]
-       /\ tLower' = [tLower EXCEPT ![t] = snapLower[s] \cup {s}]
-  /\ pc' = [pc EXCEPT ![t] = "clone_create"]
+  /\ ~refsHeld
+  /\ refsHeld' = TRUE
+  /\ pc' = [pc EXCEPT ![t] = "clone_read"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tEnv, torn>>
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
+                 usedSnap, tEnv, tSnap, tLower, torn>>
+
+CloneRead(t) ==
+  /\ pc[t] = "clone_read"
+  /\ IF \E s \in knownSnap : s \in snapMeta
+       THEN \E s \in knownSnap \cap snapMeta :
+              /\ tSnap'  = [tSnap EXCEPT ![t] = s]
+              /\ tLower' = [tLower EXCEPT ![t] = snapLower[s] \cup {s}]
+              /\ pc'     = [pc EXCEPT ![t] = "clone_create"]
+              /\ UNCHANGED <<refsHeld, tEnv>>
+       ELSE /\ refsHeld' = FALSE            \* ErrNotFound
+            /\ Idle(t)
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
+                 usedSnap, torn>>
 
 CloneCreate(t) ==
   /\ pc[t] = "clone_create"
@@ -232,65 +342,89 @@ CloneCreate(t) ==
        /\ envMeta'  = envMeta \cup {e}
        /\ envLower' = [envLower EXCEPT ![e] = tLower[t]]
        /\ tEnv'     = [tEnv EXCEPT ![t] = e]
+  /\ refsHeld' = FALSE
   /\ pc' = [pc EXCEPT ![t] = "clone_use"]
-  /\ UNCHANGED <<envDir, snapMeta, snapDiff, snapLower, mounted, open,
-                 usedSnap, tSnap, tLower, torn>>
+  /\ UNCHANGED <<envDir, snapMeta, snapDiff, snapLower, mounted, open, gShared,
+                 gExcl, known, knownSnap, usedSnap, tSnap, tLower, torn>>
 
 CloneUse(t) ==
   /\ pc[t] = "clone_use"
   /\ IF Mountable(tEnv[t])
        THEN /\ Use(tEnv[t])
             /\ pc' = [pc EXCEPT ![t] = "clone_done"]
-            /\ UNCHANGED <<tEnv, tSnap, tLower>>
-       ELSE /\ Idle(t)          \* create は env.json を残したまま RemoveAll する
-            /\ UNCHANGED <<envDir, mounted, open>>
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+            /\ UNCHANGED <<envMeta, tEnv, tSnap, tLower>>
+       ELSE /\ envMeta' = envMeta \ {tEnv[t]}   \* warm が RemoveAll する
+            /\ envDir'  = [envDir EXCEPT ![tEnv[t]] = FALSE]
+            /\ Idle(t)
+            /\ UNCHANGED <<mounted, open>>
+  /\ UNCHANGED <<envLower, snapMeta, snapDiff, snapLower, gShared, gExcl,
+                 refsHeld, known, knownSnap, usedEnv, usedSnap, torn>>
 
 CloneDone(t) ==
   /\ pc[t] = "clone_done"
   /\ Done(tEnv[t])
+  /\ known' = known \cup {tEnv[t]}
   /\ Idle(t)
-  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envLower, snapMeta, snapDiff, snapLower, gShared,
+                 gExcl, refsHeld, knownSnap, usedEnv, usedSnap, torn>>
 
 (***************************************************************************)
-(* Manager.DeleteSnapshot: snapshot.json を読む -> List() で参照を探す ->   *)
-(* RemoveAll。環境の Lower だけを見る。                                    *)
+(* Manager.DeleteSnapshot: m.refs -> snapshot.json を読む -> 環境と          *)
+(* スナップショットの Lower を見る -> RemoveAll                            *)
 (***************************************************************************)
-DeleteSnapRead(t) ==
+DeleteSnapRefs(t) ==
   /\ pc[t] = "idle"
-  /\ \E s \in snapMeta : tSnap' = [tSnap EXCEPT ![t] = s]
-  /\ pc' = [pc EXCEPT ![t] = "delsnap_list"]
+  /\ ~refsHeld
+  /\ refsHeld' = TRUE
+  /\ pc' = [pc EXCEPT ![t] = "delsnap_read"]
   /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
-                 mounted, open, usedEnv, usedSnap, tEnv, tLower, torn>>
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
+                 usedSnap, tEnv, tSnap, tLower, torn>>
+
+DeleteSnapRead(t) ==
+  /\ pc[t] = "delsnap_read"
+  /\ IF \E s \in knownSnap : s \in snapMeta
+       THEN \E s \in knownSnap \cap snapMeta :
+              /\ tSnap' = [tSnap EXCEPT ![t] = s]
+              /\ pc'    = [pc EXCEPT ![t] = "delsnap_list"]
+              /\ UNCHANGED <<refsHeld, tEnv, tLower>>
+       ELSE /\ refsHeld' = FALSE            \* ErrNotFound
+            /\ Idle(t)
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
+                 usedSnap, torn>>
 
 DeleteSnapList(t) ==
   /\ pc[t] = "delsnap_list"
-  /\ IF \E e \in envMeta : tSnap[t] \in envLower[e]
-       THEN /\ Idle(t)                              \* ErrInUse
-            /\ UNCHANGED <<snapMeta, snapDiff>>
+  /\ IF \/ \E e \in envMeta : tSnap[t] \in envLower[e]
+        \/ \E s \in snapMeta : tSnap[t] \in snapLower[s]
+       THEN /\ refsHeld' = FALSE            \* ErrInUse
+            /\ Idle(t)
        ELSE /\ pc' = [pc EXCEPT ![t] = "delsnap_remove"]
-            /\ UNCHANGED <<snapMeta, snapDiff, tEnv, tSnap, tLower>>
-  /\ UNCHANGED <<envMeta, envDir, envLower, snapLower, mounted, open, usedEnv,
+            /\ UNCHANGED <<refsHeld, tEnv, tSnap, tLower>>
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapMeta, snapDiff, snapLower,
+                 mounted, open, gShared, gExcl, known, knownSnap, usedEnv,
                  usedSnap, torn>>
 
 DeleteSnapRemove(t) ==
   /\ pc[t] = "delsnap_remove"
   /\ snapMeta' = snapMeta \ {tSnap[t]}
   /\ snapDiff' = snapDiff \ {tSnap[t]}
+  /\ refsHeld' = FALSE
   /\ Idle(t)
-  /\ UNCHANGED <<envMeta, envDir, envLower, snapLower, mounted, open, usedEnv,
-                 usedSnap, torn>>
+  /\ UNCHANGED <<envMeta, envDir, envLower, snapLower, mounted, open, gShared,
+                 gExcl, known, knownSnap, usedEnv, usedSnap, torn>>
 
 Step(t) ==
-  \/ CreateStart(t) \/ CreateUse(t) \/ CreateDone(t)
-  \/ OpGet(t) \/ OpUse(t) \/ OpRun(t) \/ OpDone(t)
-  \/ DestroyGet(t) \/ DestroyRun(t)
-  \/ CaptureGet(t) \/ CaptureUse(t) \/ CaptureCopy(t) \/ CaptureMeta(t)
-  \/ CaptureDone(t)
-  \/ CloneRead(t) \/ CloneCreate(t) \/ CloneUse(t) \/ CloneDone(t)
-  \/ DeleteSnapRead(t) \/ DeleteSnapList(t) \/ DeleteSnapRemove(t)
+  \/ CreateWrite(t) \/ CreateUse(t) \/ CreateDone(t)
+  \/ OpTake(t) \/ OpGet(t) \/ OpUse(t) \/ OpRun(t) \/ OpDone(t)
+  \/ DestroyTake(t) \/ DestroyGet(t) \/ DestroyRun(t)
+  \/ CaptureTake(t) \/ CaptureGet(t) \/ CaptureUse(t) \/ CaptureRefs(t)
+  \/ CaptureCopy(t) \/ CaptureMeta(t) \/ CaptureDone(t)
+  \/ CloneRefs(t) \/ CloneRead(t) \/ CloneCreate(t) \/ CloneUse(t)
+  \/ CloneDone(t)
+  \/ DeleteSnapRefs(t) \/ DeleteSnapRead(t) \/ DeleteSnapList(t)
+  \/ DeleteSnapRemove(t)
 
 Next == \E t \in Threads : Step(t)
 

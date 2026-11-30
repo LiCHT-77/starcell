@@ -19,11 +19,20 @@ import (
 var ErrInUse = errors.New("in use")
 
 type Manager struct {
-	root string
-	fs   layerfs.FS
-	run  runner.Runner
-	mu   sync.Mutex
-	open map[string]int
+	root   string
+	fs     layerfs.FS
+	run    runner.Runner
+	mu     sync.Mutex
+	open   map[string]int
+	guards map[string]*guard
+	// refs orders the operations that read or write the reference edges between
+	// env.json and snapshot.json against each other.
+	refs sync.Mutex
+}
+
+type guard struct {
+	rw    sync.RWMutex
+	users int
 }
 
 func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error) {
@@ -36,7 +45,7 @@ func NewManager(root string, fs layerfs.FS, run runner.Runner) (*Manager, error)
 			return nil, err
 		}
 	}
-	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}}, nil
+	return &Manager{root: abs, fs: fs, run: run, open: map[string]int{}, guards: map[string]*guard{}}, nil
 }
 
 func (m *Manager) Backends() (fs string, run string, isolation runner.Isolation) {
@@ -64,18 +73,29 @@ func (m *Manager) Create(image string, limits runner.Limits) (Environment, error
 	if _, err := os.Stat(filepath.Join(m.root, "images", image)); err != nil {
 		return Environment{}, fmt.Errorf("%w: image %q", ErrNotFound, image)
 	}
-	return m.create(image, "", []string{filepath.Join("images", image)}, limits)
-}
-
-func (m *Manager) Clone(snapshotID string, limits runner.Limits) (Environment, error) {
-	snap, err := m.Snapshot(snapshotID)
+	e, err := m.record(image, "", []string{filepath.Join("images", image)}, limits)
 	if err != nil {
 		return Environment{}, err
 	}
-	return m.create(snap.Image, snap.ID, append(append([]string{}, snap.Lower...), snap.Diff), limits)
+	return m.warm(e)
 }
 
-func (m *Manager) create(image, parent string, lower []string, limits runner.Limits) (Environment, error) {
+func (m *Manager) Clone(snapshotID string, limits runner.Limits) (Environment, error) {
+	m.refs.Lock()
+	snap, err := m.Snapshot(snapshotID)
+	if err != nil {
+		m.refs.Unlock()
+		return Environment{}, err
+	}
+	e, err := m.record(snap.Image, snap.ID, append(append([]string{}, snap.Lower...), snap.Diff), limits)
+	m.refs.Unlock()
+	if err != nil {
+		return Environment{}, err
+	}
+	return m.warm(e)
+}
+
+func (m *Manager) record(image, parent string, lower []string, limits runner.Limits) (Environment, error) {
 	e := Environment{
 		ID:        newID("env"),
 		Image:     image,
@@ -87,6 +107,10 @@ func (m *Manager) create(image, parent string, lower []string, limits runner.Lim
 	if err := writeJSON(m.metaPath(e.ID), e); err != nil {
 		return Environment{}, err
 	}
+	return e, nil
+}
+
+func (m *Manager) warm(e Environment) (Environment, error) {
 	_, release, err := m.use(e)
 	if err != nil {
 		os.RemoveAll(m.envDir(e.ID))
@@ -128,13 +152,13 @@ func (m *Manager) List() ([]Environment, error) {
 }
 
 func (m *Manager) Destroy(id string) error {
+	defer m.exclusive(id)()
 	e, err := m.Get(id)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.open, id)
 	if err := m.fs.Release(m.layers(e)); err != nil {
 		return err
 	}
@@ -142,6 +166,7 @@ func (m *Manager) Destroy(id string) error {
 }
 
 func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command) (runner.Result, error) {
+	defer m.shared(id)()
 	e, err := m.Get(id)
 	if err != nil {
 		return runner.Result{}, err
@@ -162,6 +187,7 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd runner.Command) (runn
 }
 
 func (m *Manager) Capture(id string) (Snapshot, error) {
+	defer m.exclusive(id)()
 	e, err := m.Get(id)
 	if err != nil {
 		return Snapshot{}, err
@@ -171,6 +197,8 @@ func (m *Manager) Capture(id string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	defer release()
+	m.refs.Lock()
+	defer m.refs.Unlock()
 	s := Snapshot{
 		ID:            newID("snap"),
 		EnvironmentID: e.ID,
@@ -221,9 +249,11 @@ func (m *Manager) Snapshots() ([]Snapshot, error) {
 	return out, nil
 }
 
-// DeleteSnapshot frees a snapshot's diff unless an environment cloned from it
-// still reads that diff as a lower layer.
+// DeleteSnapshot frees a snapshot's diff unless an environment or another
+// snapshot still reads that diff as a lower layer.
 func (m *Manager) DeleteSnapshot(id string) error {
+	m.refs.Lock()
+	defer m.refs.Unlock()
 	s, err := m.Snapshot(id)
 	if err != nil {
 		return err
@@ -235,6 +265,15 @@ func (m *Manager) DeleteSnapshot(id string) error {
 	for _, e := range environments {
 		if slices.Contains(e.Lower, s.Diff) {
 			return fmt.Errorf("%w: snapshot %s is a lower layer of environment %s", ErrInUse, id, e.ID)
+		}
+	}
+	snapshots, err := m.Snapshots()
+	if err != nil {
+		return err
+	}
+	for _, other := range snapshots {
+		if slices.Contains(other.Lower, s.Diff) {
+			return fmt.Errorf("%w: snapshot %s is a lower layer of snapshot %s", ErrInUse, id, other.ID)
 		}
 	}
 	return os.RemoveAll(m.snapshotDir(id))
@@ -321,11 +360,50 @@ func (m *Manager) use(e Environment) (root string, release func(), err error) {
 }
 
 func (m *Manager) useID(id string) (string, func(), error) {
+	unguard := m.shared(id)
 	e, err := m.Get(id)
 	if err != nil {
+		unguard()
 		return "", nil, err
 	}
-	return m.use(e)
+	root, release, err := m.use(e)
+	if err != nil {
+		unguard()
+		return "", nil, err
+	}
+	return root, func() { release(); unguard() }, nil
+}
+
+// An operation that needs both takes the environment guard before m.refs.
+func (m *Manager) shared(id string) func()    { return m.acquire(id, false) }
+func (m *Manager) exclusive(id string) func() { return m.acquire(id, true) }
+
+func (m *Manager) acquire(id string, write bool) func() {
+	m.mu.Lock()
+	g := m.guards[id]
+	if g == nil {
+		g = &guard{}
+		m.guards[id] = g
+	}
+	g.users++
+	m.mu.Unlock()
+	if write {
+		g.rw.Lock()
+	} else {
+		g.rw.RLock()
+	}
+	return func() {
+		if write {
+			g.rw.Unlock()
+		} else {
+			g.rw.RUnlock()
+		}
+		m.mu.Lock()
+		if g.users--; g.users == 0 {
+			delete(m.guards, id)
+		}
+		m.mu.Unlock()
+	}
 }
 
 func (m *Manager) done(e Environment) {
