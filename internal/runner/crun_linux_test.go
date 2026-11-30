@@ -146,3 +146,33 @@ func TestNestedUserNamespaceIsDenied(t *testing.T) {
 		t.Errorf("a nested user namespace was allowed: %+v", res)
 	}
 }
+
+// Two commands in one environment run in their own cgroups, so stopping one
+// does not take the other's processes with it.
+func TestParallelCommandsInOneEnvironmentDoNotKillEachOther(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-parallel", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64}}
+	survivor := make(chan runner.Result, 1)
+	go func() {
+		res, err := run.Run(context.Background(), spec, runner.Command{
+			Argv: []string{"/bin/sh", "-c", "sleep 3; echo survived"},
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		survivor <- res
+	}()
+	time.Sleep(500 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := run.Run(ctx, spec, runner.Command{Argv: []string{"/bin/sleep", "30"}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the deadline", err)
+	}
+
+	res := <-survivor
+	if res.Stdout != "survived\n" {
+		t.Fatalf("stdout = %q (exit %d, stderr %q), want the other command to have finished",
+			res.Stdout, res.ExitCode, res.Stderr)
+	}
+}

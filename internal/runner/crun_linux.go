@@ -60,14 +60,14 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 		return Result{}, err
 	}
 	defer os.RemoveAll(bundle)
-	config, err := json.Marshal(c.ociConfig(spec, cmd))
+	id := spec.ID + "-" + randomHex(4)
+	config, err := json.Marshal(c.ociConfig(spec, cmd, id))
 	if err != nil {
 		return Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(bundle, "config.json"), config, 0o600); err != nil {
 		return Result{}, err
 	}
-	id := spec.ID + "-" + randomHex(4)
 	defer c.remove(id)
 
 	proc := exec.CommandContext(ctx, c.Binary, "--root", c.StateDir, "run", "--bundle", bundle, id)
@@ -106,13 +106,16 @@ func (c *Crun) crun(args ...string) error {
 	return nil
 }
 
-func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
+func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
 	namespaces := []map[string]any{
 		{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "cgroup"},
 	}
 	linux := map[string]any{
 		"namespaces":  namespaces,
-		"cgroupsPath": "starcell/" + spec.ID,
+		// Under the environment, so the commands of one environment are grouped,
+		// but one per command: crun signals and deletes a whole cgroup, which on a
+		// shared one reaches the other commands of the same environment.
+		"cgroupsPath": "starcell/" + spec.ID + "/" + id,
 		"resources":   resources(spec.Limits),
 		"seccomp":     seccomp(),
 		"maskedPaths": []string{
