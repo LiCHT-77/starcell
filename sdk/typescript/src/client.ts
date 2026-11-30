@@ -3,6 +3,7 @@ import http from "node:http";
 export type Limits = {
   memoryBytes?: number;
   cpuShares?: number;
+  cpuPercent?: number;
   maxPids?: number;
 };
 

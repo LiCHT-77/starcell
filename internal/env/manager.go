@@ -19,13 +19,23 @@ import (
 var ErrInUse = errors.New("in use")
 
 // Policy is what the daemon enforces on every environment, whatever the request
-// asks for. ExecTimeout is both the default and the ceiling for one command.
+// asks for. ExecTimeout is both the default and the ceiling for one command,
+// and Limits fills what a create request leaves out.
 type Policy struct {
 	ExecTimeout time.Duration
+	Limits      runner.Limits
 }
 
 func DefaultPolicy() Policy {
-	return Policy{ExecTimeout: 5 * time.Minute}
+	return Policy{
+		ExecTimeout: 5 * time.Minute,
+		Limits: runner.Limits{
+			MemoryBytes: 2 << 30,
+			CPUShares:   1024,
+			CPUPercent:  200,
+			MaxPIDs:     512,
+		},
+	}
 }
 
 type Manager struct {
@@ -118,7 +128,7 @@ func (m *Manager) record(image, parent string, lower []string, limits runner.Lim
 		Image:     image,
 		Parent:    parent,
 		Lower:     lower,
-		Limits:    limits,
+		Limits:    limits.OrDefault(m.policy.Limits),
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := writeJSON(m.metaPath(e.ID), e); err != nil {

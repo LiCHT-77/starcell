@@ -9,10 +9,31 @@ import (
 )
 
 // Limits is the per-environment resource budget enforced by the runner.
+// CPUPercent is an absolute cap in percent of one core, where CPUShares only
+// weighs an environment against the others competing for the CPU.
 type Limits struct {
 	MemoryBytes int64 `json:"memoryBytes,omitempty"`
 	CPUShares   int   `json:"cpuShares,omitempty"`
+	CPUPercent  int   `json:"cpuPercent,omitempty"`
 	MaxPIDs     int   `json:"maxPids,omitempty"`
+}
+
+// OrDefault fills the limits a request left out, so an environment created
+// without any is still capped.
+func (l Limits) OrDefault(d Limits) Limits {
+	if l.MemoryBytes == 0 {
+		l.MemoryBytes = d.MemoryBytes
+	}
+	if l.CPUShares == 0 {
+		l.CPUShares = d.CPUShares
+	}
+	if l.CPUPercent == 0 {
+		l.CPUPercent = d.CPUPercent
+	}
+	if l.MaxPIDs == 0 {
+		l.MaxPIDs = d.MaxPIDs
+	}
+	return l
 }
 
 type Spec struct {

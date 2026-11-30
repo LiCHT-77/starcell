@@ -32,7 +32,7 @@ func rootfs(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, "bin", "busybox"), busybox, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare"} {
+	for _, applet := range []string{"sh", "sleep", "yes", "head", "echo", "unshare", "cat", "rm", "mknod"} {
 		if err := os.Symlink("busybox", filepath.Join(root, "bin", applet)); err != nil {
 			t.Fatal(err)
 		}
@@ -86,6 +86,22 @@ func TestOutputIsCapped(t *testing.T) {
 	}
 	if len(res.Stdout) > 1<<20 {
 		t.Errorf("stdout kept %d bytes", len(res.Stdout))
+	}
+}
+
+// The absolute CPU cap has to reach the cgroup, which the container sees
+// through its own cgroup namespace.
+func TestCPUPercentReachesTheCgroup(t *testing.T) {
+	run := crun(t)
+	spec := runner.Spec{ID: "env-cpu", Root: rootfs(t), Limits: runner.Limits{MaxPIDs: 64, CPUPercent: 50}}
+	res, err := run.Run(context.Background(), spec, runner.Command{
+		Argv: []string{"/bin/cat", "/sys/fs/cgroup/cpu.max"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(res.Stdout) != "50000 100000" {
+		t.Fatalf("cpu.max = %q (stderr %q), want half a core", res.Stdout, res.Stderr)
 	}
 }
 

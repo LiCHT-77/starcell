@@ -79,6 +79,29 @@ func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
 	}
 }
 
+// An environment created without limits still gets the daemon's, so a request
+// that omits them cannot produce an uncapped environment.
+func TestCreateFillsTheLimitsTheRequestLeftOut(t *testing.T) {
+	policy := env.Policy{Limits: runner.Limits{MemoryBytes: 1 << 30, CPUShares: 512, CPUPercent: 150, MaxPIDs: 256}}
+	m, _ := newManagerWithPolicy(t, &recordingRunner{}, policy)
+
+	filled, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled.Limits != policy.Limits {
+		t.Fatalf("limits = %+v, want %+v", filled.Limits, policy.Limits)
+	}
+	asked, err := m.Create("base", runner.Limits{MemoryBytes: 64 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := runner.Limits{MemoryBytes: 64 << 20, CPUShares: 512, CPUPercent: 150, MaxPIDs: 256}
+	if asked.Limits != want {
+		t.Fatalf("limits = %+v, want %+v", asked.Limits, want)
+	}
+}
+
 func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	m, run, root := newManager(t)
 	limits := runner.Limits{MemoryBytes: 1 << 30, CPUShares: 100, MaxPIDs: 128}
@@ -96,8 +119,8 @@ func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
 	if want := filepath.Join(root, "environments", e.ID, "upper"); run.spec.Root != want {
 		t.Fatalf("root = %q, want %q", run.spec.Root, want)
 	}
-	if run.spec.ID != e.ID || run.spec.Limits != limits {
-		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, limits)
+	if run.spec.ID != e.ID || run.spec.Limits != e.Limits {
+		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, e.Limits)
 	}
 	if run.cmd.Cwd != "/workspace" || run.cmd.Env["HOME"] != "/root" {
 		t.Fatalf("command = %+v", run.cmd)

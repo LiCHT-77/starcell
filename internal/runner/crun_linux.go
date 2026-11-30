@@ -157,13 +157,22 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 	}
 }
 
+const cpuPeriod = 100000
+
 func resources(l Limits) map[string]any {
 	out := map[string]any{}
 	if l.MemoryBytes > 0 {
 		out["memory"] = map[string]any{"limit": l.MemoryBytes}
 	}
-	if l.CPUShares > 0 {
-		out["cpu"] = map[string]any{"shares": l.CPUShares}
+	if cpu := map[string]any{}; l.CPUShares > 0 || l.CPUPercent > 0 {
+		if l.CPUShares > 0 {
+			cpu["shares"] = l.CPUShares
+		}
+		if l.CPUPercent > 0 {
+			cpu["period"] = cpuPeriod
+			cpu["quota"] = l.CPUPercent * cpuPeriod / 100
+		}
+		out["cpu"] = cpu
 	}
 	if l.MaxPIDs > 0 {
 		out["pids"] = map[string]any{"limit": l.MaxPIDs}
