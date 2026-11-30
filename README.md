@@ -6,7 +6,7 @@
 - Environment Runtime (`starcelld`): Linux 環境の生成、コマンド実行、スナップショット、複製、破棄。AI については何も知らない。
 - Sandbox: 環境ごとのプロセス隔離とリソース制限。crun（OCI ランタイム）を呼ぶ。
 
-環境は「状態」であってプロセスではない。停止中の環境は常駐プロセスを持たず、ディスク上のメタデータとレイヤーだけで表される。コマンドを実行する間だけプロセスが生まれる。
+環境は「状態」であってプロセスではない。停止中の環境は常駐プロセスを持たず、ディスク上のメタデータとレイヤーだけで表される。コマンドを実行する間とファイル API を処理する間だけ、プロセスと overlay のマウントが生まれる。
 
 ## 構成
 
@@ -17,7 +17,8 @@ Agent Runtime (TypeScript)        sdk/typescript
 Environment Runtime (Go)          cmd/starcelld
   ├─ internal/env                 Environment / Snapshot のライフサイクル
   ├─ internal/layerfs             CoW ファイルシステム（overlay / copy）
-  └─ internal/runner              プロセス実行（crun / exec）
+  ├─ internal/fsroot              環境の root から出られないファイル操作
+  └─ internal/runner              プロセス実行（crun）
 ```
 
 状態は 1 つのディレクトリに集約する。メタデータは環境ごとの `env.json` で、DB は使わない。
@@ -36,9 +37,21 @@ Environment Runtime (Go)          cmd/starcelld
 |---|---|
 | `layerfs=overlay` | 既定。OverlayFS で lower を共有する |
 | `layerfs=copy` | lower を upper にコピーする。状態ディレクトリが overlay の upperdir になれないファイルシステム（tmpfs など）向け |
-| `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups v2、capability 制限 |
+| `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups v2、capability 制限、seccomp |
 
-`starcelld` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。`GET /v1/info` の `isolated` で現在の構成が分かる。
+`starcelld` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。
+
+## 隔離の範囲
+
+`GET /v1/info` の `isolation` が、その構成で実際に効いているものを返す。
+
+- 環境の root はホストの root。user namespace は使っていないので、ホストの root と同じ uid で動く。
+- ネットワークは host namespace を共有する。環境ごとの独立した localhost は無い。
+- seccomp は deny リスト。入れ子の user namespace（`clone`/`unshare` の `CLONE_NEWUSER`）と、capability では止まらないカーネル機能（`bpf`、`perf_event_open`、`userfaultfd`、`io_uring`、鍵管理、モジュール操作）を EPERM で落とす。
+- ファイル API のパスは `openat2(RESOLVE_IN_ROOT)` で解決する。環境の中で作った `/etc/passwd` へのシンボリックリンクも、環境の中の `/etc/passwd` として解決される。
+- exec の stdout と stderr は 1 MiB で打ち切り、`truncated` で知らせる。
+
+信頼できないコードを環境の中で動かす前提なら、ホストの root を取られた時の影響範囲を別に用意すること（専用ホスト、VM）。
 
 ## 使う
 
@@ -60,10 +73,10 @@ import { StarcellClient, createEnvironmentTools } from "@starcell/environment";
 const client = new StarcellClient({ socketPath: "/run/starcell/starcelld.sock" });
 const env = await client.create({
   image: "ubuntu-dev",
-  limits: { memoryBytes: 2 * 1024 ** 3, cpuWeight: 100, maxPids: 256 },
+  limits: { memoryBytes: 2 * 1024 ** 3, cpuShares: 1024, maxPids: 256 },
 });
 
-await env.exec("apt-get install -y redis", { cwd: "/root" });
+await env.exec("apt-get install -y redis", { cwd: "/root", timeoutMs: 600_000 });
 const fork = await env.fork();          // snapshot してから CoW で複製
 const tools = createEnvironmentTools(env); // ハーネスに渡す
 await env.destroy();
@@ -75,11 +88,12 @@ await env.destroy();
 
 | | |
 |---|---|
-| `GET /v1/info` | バックエンドと image 一覧 |
+| `GET /v1/info` | バックエンド、隔離の内容、image 一覧 |
 | `POST /v1/environments` | `{image, limits}` |
 | `GET /v1/environments`, `GET\|DELETE /v1/environments/{id}` | 一覧、取得、破棄 |
-| `POST /v1/environments/{id}/exec` | `{argv, cwd, env, stdin}` → `{exitCode, stdout, stderr}` |
+| `POST /v1/environments/{id}/exec` | `{argv, cwd, env, stdin, timeoutMs}` → `{exitCode, stdout, stderr, truncated}` |
 | `POST /v1/environments/{id}/snapshots` | 書き込みレイヤーを捕捉 |
+| `GET /v1/snapshots`, `DELETE /v1/snapshots/{id}` | 一覧、削除（複製元として使われている間は 409） |
 | `POST /v1/snapshots/{id}/clone` | スナップショットから環境を生成 |
 | `GET\|PUT\|DELETE /v1/environments/{id}/files?path=` | ファイル読み書き削除 |
 | `GET /v1/environments/{id}/files/list?path=` | ディレクトリ一覧 |
@@ -87,16 +101,16 @@ await env.destroy();
 ## 検証
 
 ```sh
-go test ./...            # Manager の振る舞い。ランナーは記録用のフェイク
+go test ./...            # Manager とパス解決。overlay と crun を使うテストは Linux でだけ走る
 ./scripts/test-linux.sh  # Docker 内で overlay + crun の実物に対して通す
 ```
 
-`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。統合テストは busybox の rootfs を image にして `starcelld` を起動し、`pwd` と `$$` と `hostname` で namespace を、`maxPids` で cgroups v2 の強制を確認する。
+`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。overlay を使うテストは upperdir を置ける場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。統合テストは busybox の rootfs を image にして `starcelld` を起動し、namespace、`maxPids` の強制、環境から出られないファイル操作、タイムアウトを確認する。
 
 ## 現状の範囲
 
 実装済みは、環境のライフサイクル、CoW によるスナップショットと複製、コマンド実行、ファイル API。
 
-未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、Btrfs サブボリューム、ディスククォータ、Nomad のジョブ定義。`crun` バックエンドは host network のまま動くため、環境ごとの独立した localhost はまだ無い。
+未実装: PTY、ポート公開のリバースプロキシ、ネットワーク namespace と egress プロキシ、user namespace、Btrfs サブボリューム、ディスククォータ、Nomad のジョブ定義。
 
 `overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64 で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。

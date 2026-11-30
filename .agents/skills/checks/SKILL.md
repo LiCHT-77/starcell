@@ -15,9 +15,11 @@ description: "starcell の緑の定義。変更を検証済みと言う前と、
     $ GOOS=linux GOARCH=amd64 go build ./...
     $ ./scripts/test-linux.sh
 
-実測: vet 0.3s、go test 0.7s（キャッシュ無し）、クロスビルド 0.5s、test-linux.sh 7.2s（イメージキャッシュあり。初回の build は apt と node の取得で数分）。
+実測: vet 0.3s、go test 1.3s（キャッシュ無し）、クロスビルド 0.5s、test-linux.sh 8.1s（イメージキャッシュあり。初回の build は apt と node の取得で数分）。
 
-`scripts/test-linux.sh` が本物のバックエンド（overlay + crun）を通す唯一の経路。privileged な Linux コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。ホストの `go test ./...` はランナーを記録用のフェイクに差し替えているので、これを欠かすと crun と overlay を一切検証しないまま通る。
+`scripts/test-linux.sh` が本物のバックエンド（overlay + crun）を通す唯一の経路。privileged な Linux コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。ホストの `go test ./...` は build tag と skip で overlay と crun のテストが外れるので、これを欠かすとそこを一切検証しないまま通る。
+
+overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。`scripts/test-linux.sh` がボリュームのパスを渡す。他の経路で `go test ./...` を叩くとそのテストは黙って skip されるので、skip 数も読む。
 
 `gofmt -l` は整形されていないファイルを並べても exit 0 を返すので、`test -z` で包む。包まない形は判定にならない。
 
