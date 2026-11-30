@@ -1,7 +1,7 @@
 {
-  "name": "@asterism/environment",
+  "name": "@starcell/environment",
   "version": "0.1.0",
-  "description": "Client for the asterism environment runtime: agent harnesses run here, commands run in the environment.",
+  "description": "Client for the starcell environment runtime: agent harnesses run here, commands run in the environment.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

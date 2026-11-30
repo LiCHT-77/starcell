@@ -6,14 +6,14 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { AsterismClient, AsterismError, createEnvironmentTools } from "../src/index.ts";
+import { StarcellClient, StarcellError, createEnvironmentTools } from "../src/index.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const stateRoot = fs.mkdtempSync(
-  path.join(process.env.ASTERISM_TEST_ROOT ?? os.tmpdir(), "asterism-it-"),
+  path.join(process.env.STARCELL_TEST_ROOT ?? os.tmpdir(), "starcell-it-"),
 );
-const socketPath = path.join(stateRoot, "asterismd.sock");
-const client = new AsterismClient({ socketPath });
+const socketPath = path.join(stateRoot, "starcelld.sock");
+const client = new StarcellClient({ socketPath });
 
 // The image is a busybox rootfs: the environment runs its own /bin/sh, not the host's.
 function writeBusyboxImage(image: string): void {
@@ -33,8 +33,8 @@ let daemon: ReturnType<typeof spawn>;
 before(async () => {
   writeBusyboxImage(path.join(stateRoot, "images", "base"));
 
-  const binary = path.join(stateRoot, "asterismd");
-  const build = spawnSync("go", ["build", "-o", binary, "./cmd/asterismd"], {
+  const binary = path.join(stateRoot, "starcelld");
+  const build = spawnSync("go", ["build", "-o", binary, "./cmd/starcelld"], {
     cwd: repoRoot,
     encoding: "utf8",
   });
@@ -46,7 +46,7 @@ before(async () => {
   const deadline = Date.now() + 10_000;
   while (!fs.existsSync(socketPath)) {
     if (Date.now() > deadline || daemon.exitCode !== null) {
-      throw new Error("asterismd did not start");
+      throw new Error("starcelld did not start");
     }
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -143,7 +143,7 @@ test("a fork keeps the snapshot state and diverges from its parent", async () =>
   assert.notEqual(fork.id, parent.id);
 
   await fork.files.write("/workspace/fork-only.txt", "x");
-  await assert.rejects(parent.files.read("/workspace/fork-only.txt"), AsterismError);
+  await assert.rejects(parent.files.read("/workspace/fork-only.txt"), StarcellError);
 
   const ids = (await client.list()).map((e) => e.id);
   assert.ok(ids.includes(parent.id) && ids.includes(fork.id));
@@ -155,10 +155,10 @@ test("paths outside the environment are rejected", async () => {
   const env = await client.create({ image: "base" });
   const error = await client.get("../../etc").then(
     () => null,
-    (e: AsterismError) => e,
+    (e: StarcellError) => e,
   );
   assert.equal(error?.code, "invalid_argument");
-  await assert.rejects(env.files.read("/../../../etc/hosts"), (e: AsterismError) => {
+  await assert.rejects(env.files.read("/../../../etc/hosts"), (e: StarcellError) => {
     assert.equal(e.code, "not_found");
     return true;
   });

@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/LiCHT-77/asterism/internal/runner"
+	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
 var (

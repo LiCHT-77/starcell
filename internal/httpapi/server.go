@@ -7,8 +7,8 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/LiCHT-77/asterism/internal/env"
-	"github.com/LiCHT-77/asterism/internal/runner"
+	"github.com/LiCHT-77/starcell/internal/env"
+	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
 const maxFileBytes = 64 << 20

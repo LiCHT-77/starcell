@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/LiCHT-77/asterism/internal/env"
-	"github.com/LiCHT-77/asterism/internal/layerfs"
-	"github.com/LiCHT-77/asterism/internal/runner"
+	"github.com/LiCHT-77/starcell/internal/env"
+	"github.com/LiCHT-77/starcell/internal/layerfs"
+	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
 // The real runner needs Linux and crun, which scripts/test-linux.sh covers end

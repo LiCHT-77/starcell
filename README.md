@@ -1,9 +1,9 @@
-# asterism
+# starcell
 
 多数の AI エージェントに「1体につき1台の Linux 開発環境」を与えるためのランタイム。エージェント本体（LLM との対話、セッション状態）は環境の外で動き、シェルとファイル操作だけを環境に委譲する。
 
 - Agent Runtime: ホスト側で動く。LLM の認証情報とセッションを持つ。環境が壊れても状態は残る。
-- Environment Runtime (`asterismd`): Linux 環境の生成、コマンド実行、スナップショット、複製、破棄。AI については何も知らない。
+- Environment Runtime (`starcelld`): Linux 環境の生成、コマンド実行、スナップショット、複製、破棄。AI については何も知らない。
 - Sandbox: 環境ごとのプロセス隔離とリソース制限。crun（OCI ランタイム）を呼ぶ。
 
 環境は「状態」であってプロセスではない。停止中の環境は常駐プロセスを持たず、ディスク上のメタデータとレイヤーだけで表される。コマンドを実行する間だけプロセスが生まれる。
@@ -14,7 +14,7 @@
 Agent Runtime (TypeScript)        sdk/typescript
   └─ createEnvironmentTools()     bash / read / write / edit / list
         │ Unix domain socket + JSON over HTTP
-Environment Runtime (Go)          cmd/asterismd
+Environment Runtime (Go)          cmd/starcelld
   ├─ internal/env                 Environment / Snapshot のライフサイクル
   ├─ internal/layerfs             CoW ファイルシステム（overlay / copy）
   └─ internal/runner              プロセス実行（crun / exec）
@@ -38,26 +38,26 @@ Environment Runtime (Go)          cmd/asterismd
 | `layerfs=copy` | lower を upper にコピーする。状態ディレクトリが overlay の upperdir になれないファイルシステム（tmpfs など）向け |
 | `runner=crun` | 既定。OCI 設定を生成して `crun run`。pid/ipc/uts/mount/cgroup namespace、cgroups v2、capability 制限 |
 
-`asterismd` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。`GET /v1/info` の `isolated` で現在の構成が分かる。
+`starcelld` は Linux 専用で、`crun` を PATH に要求する。隔離しないバックエンドは持たない。`GET /v1/info` の `isolated` で現在の構成が分かる。
 
 ## 使う
 
 image は rootfs のディレクトリ。環境は自分の `/bin/sh` を使うので、シェルと必要なライブラリが入っていること。OCI イメージから作る例:
 
 ```sh
-mkdir -p /var/lib/asterism/images/ubuntu-dev
-docker export "$(docker create ubuntu:24.04)" | tar -x -C /var/lib/asterism/images/ubuntu-dev
+mkdir -p /var/lib/starcell/images/ubuntu-dev
+docker export "$(docker create ubuntu:24.04)" | tar -x -C /var/lib/starcell/images/ubuntu-dev
 ```
 
 ```sh
-go build -o bin/asterismd ./cmd/asterismd
-sudo bin/asterismd -root /var/lib/asterism -socket /run/asterism/asterismd.sock
+go build -o bin/starcelld ./cmd/starcelld
+sudo bin/starcelld -root /var/lib/starcell -socket /run/starcell/starcelld.sock
 ```
 
 ```ts
-import { AsterismClient, createEnvironmentTools } from "@asterism/environment";
+import { StarcellClient, createEnvironmentTools } from "@starcell/environment";
 
-const client = new AsterismClient({ socketPath: "/run/asterism/asterismd.sock" });
+const client = new StarcellClient({ socketPath: "/run/starcell/starcelld.sock" });
 const env = await client.create({
   image: "ubuntu-dev",
   limits: { memoryBytes: 2 * 1024 ** 3, cpuWeight: 100, maxPids: 256 },
@@ -91,7 +91,7 @@ go test ./...            # Manager の振る舞い。ランナーは記録用の
 ./scripts/test-linux.sh  # Docker 内で overlay + crun の実物に対して通す
 ```
 
-`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。統合テストは busybox の rootfs を image にして `asterismd` を起動し、`pwd` と `$$` と `hostname` で namespace を、`maxPids` で cgroups v2 の強制を確認する。
+`scripts/test-linux.sh` は `test/linux/Dockerfile` のイメージを建て、privileged コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。統合テストは busybox の rootfs を image にして `starcelld` を起動し、`pwd` と `$$` と `hostname` で namespace を、`maxPids` で cgroups v2 の強制を確認する。
 
 ## 現状の範囲
 
