@@ -13,15 +13,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/LiCHT-77/asterism/internal/env"
-	"github.com/LiCHT-77/asterism/internal/httpapi"
-	"github.com/LiCHT-77/asterism/internal/layerfs"
-	"github.com/LiCHT-77/asterism/internal/runner"
+	"github.com/LiCHT-77/starcell/internal/env"
+	"github.com/LiCHT-77/starcell/internal/httpapi"
+	"github.com/LiCHT-77/starcell/internal/layerfs"
+	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
 func main() {
-	root := flag.String("root", "/var/lib/asterism", "directory holding images, environments and snapshots")
-	socket := flag.String("socket", "/run/asterism/asterismd.sock", "unix socket to listen on")
+	root := flag.String("root", "/var/lib/starcell", "directory holding images, environments and snapshots")
+	socket := flag.String("socket", "/run/starcell/starcelld.sock", "unix socket to listen on")
 	fsName := flag.String("layerfs", "auto", "filesystem backend: auto|overlay|copy")
 	runName := flag.String("runner", "auto", "process backend: auto|crun|exec")
 	flag.Parse()
@@ -62,7 +62,7 @@ func main() {
 		server.Shutdown(shutdown)
 	}()
 
-	log.Printf("asterismd listening on %s (layerfs=%s runner=%s isolated=%t)",
+	log.Printf("starcelld listening on %s (layerfs=%s runner=%s isolated=%t)",
 		*socket, fs.Name(), run.Name(), run.Isolated())
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)

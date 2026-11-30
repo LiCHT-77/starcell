@@ -1,6 +1,6 @@
 export {
-  AsterismClient,
-  AsterismError,
+  StarcellClient,
+  StarcellError,
   Environment,
   type DirEntry,
   type EnvironmentRecord,

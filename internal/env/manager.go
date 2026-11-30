@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/LiCHT-77/asterism/internal/layerfs"
-	"github.com/LiCHT-77/asterism/internal/runner"
+	"github.com/LiCHT-77/starcell/internal/layerfs"
+	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
 type Manager struct {

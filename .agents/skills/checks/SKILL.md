@@ -1,6 +1,6 @@
 ---
 name: checks
-description: "asterism の緑の定義。変更を検証済みと言う前と、最初の編集前に読む。go vet / go test / Linux クロスビルド / Docker 内での crun 統合テストの走らせ方と、避ける経路。"
+description: "starcell の緑の定義。変更を検証済みと言う前と、最初の編集前に読む。go vet / go test / Linux クロスビルド / Docker 内での crun 統合テストの走らせ方と、避ける経路。"
 ---
 
 # Checks
@@ -29,7 +29,7 @@ description: "asterism の緑の定義。変更を検証済みと言う前と、
 
       $ go version
 
-- Docker が起動していること。`test-linux.sh` は privileged コンテナと `asterism-test-state` ボリュームを使う。
+- Docker が起動していること。`test-linux.sh` は privileged コンテナと `starcell-test-state` ボリュームを使う。
 
       $ docker info --format '{{.ServerVersion}}'
 
@@ -42,7 +42,7 @@ description: "asterism の緑の定義。変更を検証済みと言う前と、
 
 ## 避ける経路
 
-- ホストで `cd sdk/typescript && node --test test/*.test.ts` を直接叩かない。macOS には crun と busybox が無く、`asterismd` も起動しない。`scripts/test-linux.sh` 経由だけ。
+- ホストで `cd sdk/typescript && node --test test/*.test.ts` を直接叩かない。macOS には crun と busybox が無く、`starcelld` も起動しない。`scripts/test-linux.sh` 経由だけ。
 - TypeScript の型検査は入れていない。`tsc` を入れるには npm install が必要で、オフラインでは走らない。型はエディタと統合テストの実行時エラーまでしか見ていない。
 - `--privileged` を外した構成は検証していない。overlay の mount と cgroup の書き込みに権限が必要。
 

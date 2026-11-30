@@ -52,13 +52,13 @@ export type RuntimeInfo = {
   images: string[];
 };
 
-export class AsterismError extends Error {
+export class StarcellError extends Error {
   code: string;
   status: number;
 
   constructor(status: number, code: string, message: string) {
     super(message);
-    this.name = "AsterismError";
+    this.name = "StarcellError";
     this.status = status;
     this.code = code;
   }
@@ -89,7 +89,7 @@ function send(
   });
 }
 
-export class AsterismClient {
+export class StarcellClient {
   readonly socketPath: string;
 
   constructor(options: { socketPath: string }) {
@@ -108,7 +108,7 @@ export class AsterismClient {
           message = parsed.error.message;
         }
       } catch {}
-      throw new AsterismError(res.status, code, message);
+      throw new StarcellError(res.status, code, message);
     }
     return res.body;
   }
@@ -159,10 +159,10 @@ export class AsterismClient {
 }
 
 export class Environment {
-  readonly client: AsterismClient;
+  readonly client: StarcellClient;
   readonly record: EnvironmentRecord;
 
-  constructor(client: AsterismClient, record: EnvironmentRecord) {
+  constructor(client: StarcellClient, record: EnvironmentRecord) {
     this.client = client;
     this.record = record;
   }

@@ -21,7 +21,7 @@ func openCrun() (Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runner: crun not found in PATH: %w", err)
 	}
-	state, err := os.MkdirTemp("", "asterism-crun-")
+	state, err := os.MkdirTemp("", "starcell-crun-")
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func (c *Crun) ociConfig(spec Spec, cmd Command) map[string]any {
 	}
 	linux := map[string]any{
 		"namespaces":  namespaces,
-		"cgroupsPath": "asterism/" + spec.ID,
+		"cgroupsPath": "starcell/" + spec.ID,
 		"resources":   resources(spec.Limits),
 		"maskedPaths": []string{
 			"/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",

@@ -3,14 +3,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-docker build -t asterism-test test/linux
-docker volume create asterism-test-state >/dev/null
+docker build -t starcell-test test/linux
+docker volume create starcell-test-state >/dev/null
 exec docker run --rm --privileged \
   -v "$PWD:/src" \
-  -v asterism-test-state:/var/lib/asterism \
-  -e ASTERISM_TEST_ROOT=/var/lib/asterism \
-  asterism-test sh -ec '
-    rm -rf /var/lib/asterism/*
+  -v starcell-test-state:/var/lib/starcell \
+  -e STARCELL_TEST_ROOT=/var/lib/starcell \
+  starcell-test sh -ec '
+    rm -rf /var/lib/starcell/*
     go vet ./...
     go test ./...
     cd sdk/typescript && node --test test/*.test.ts
