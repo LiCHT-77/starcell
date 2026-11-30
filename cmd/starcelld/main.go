@@ -35,6 +35,9 @@ func main() {
 		"commands running at once across every environment; 0 removes the bound")
 	flag.Int64Var(&policy.DiskReserve, "disk-reserve", policy.DiskReserve,
 		"free bytes on the state filesystem no environment may spend; 0 removes the bound")
+	policy.MemoryBudget = env.MemoryBudget()
+	flag.Int64Var(&policy.MemoryBudget, "memory-budget", policy.MemoryBudget,
+		"memory the commands running at once may promise between them; 0 removes the bound")
 	flag.Parse()
 
 	fs, err := layerfs.Open(*fsName)
@@ -80,8 +83,10 @@ func main() {
 	}()
 
 	isolation := run.Isolation()
-	log.Printf("starcelld listening on %s (layerfs=%s runner=%s namespaces=%v network=%s seccomp=%s)",
-		*socket, fs.Name(), run.Name(), isolation.Namespaces, isolation.Network, isolation.Seccomp)
+	log.Printf("starcelld listening on %s (layerfs=%s runner=%s namespaces=%v network=%s seccomp=%s "+
+		"maxCommands=%d memoryBudget=%d diskReserve=%d)",
+		*socket, fs.Name(), run.Name(), isolation.Namespaces, isolation.Network, isolation.Seccomp,
+		policy.MaxCommands, policy.MemoryBudget, policy.DiskReserve)
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
