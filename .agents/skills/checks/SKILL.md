@@ -1,0 +1,52 @@
+---
+name: checks
+description: "asterism の緑の定義。変更を検証済みと言う前と、最初の編集前に読む。go vet / go test / Linux クロスビルド / Docker 内での crun 統合テストの走らせ方と、避ける経路。"
+---
+
+# Checks
+
+緑 = 以下が全て exit 0。CI サービスの表示は参考情報で、判定ではない。
+
+リポジトリルートで:
+
+    $ test -z "$(gofmt -l .)"
+    $ go vet ./...
+    $ go test ./...
+    $ GOOS=linux GOARCH=amd64 go build ./...
+    $ ./scripts/test-linux.sh
+
+実測: vet 0.3s、go test 0.7s（キャッシュ無し）、クロスビルド 0.5s、test-linux.sh 7.2s（イメージキャッシュあり。初回の build は apt と node の取得で数分）。
+
+`scripts/test-linux.sh` が本物のバックエンド（overlay + crun）を通す唯一の経路。privileged な Linux コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。ホストの `go test ./...` はランナーを記録用のフェイクに差し替えているので、これを欠かすと crun と overlay を一切検証しないまま通る。
+
+`gofmt -l` は整形されていないファイルを並べても exit 0 を返すので、`test -z` で包む。包まない形は判定にならない。
+
+`GOOS=linux` のビルドは Docker を立てずに `internal/layerfs/overlay_linux.go` と `internal/runner/crun_linux.go` を型検査する経路。macOS では build tag で外れるため、これを抜くと Linux 専用コードが壊れたまま通る。
+
+## 前提
+
+- Go 1.23 以上。
+
+      $ go version
+
+- Docker が起動していること。`test-linux.sh` は privileged コンテナと `asterism-test-state` ボリュームを使う。
+
+      $ docker info --format '{{.ServerVersion}}'
+
+- コンテナの中の Node と crun はイメージが持つので、ホストに Node は不要。npm install も不要（`sdk/typescript` は依存を持たない）。
+- 状態をボリュームに置くのは、overlay の upperdir がコンテナの overlay2 上や tmpfs 上では使えないため。
+
+## スコープ
+
+絞らない。全体で 10 秒弱なので、変更ファイルの算出より全部走らせる方が速く、判定も単純になる。
+
+## 避ける経路
+
+- ホストで `cd sdk/typescript && node --test test/*.test.ts` を直接叩かない。macOS には crun と busybox が無く、`asterismd` も起動しない。`scripts/test-linux.sh` 経由だけ。
+- TypeScript の型検査は入れていない。`tsc` を入れるには npm install が必要で、オフラインでは走らない。型はエディタと統合テストの実行時エラーまでしか見ていない。
+- `--privileged` を外した構成は検証していない。overlay の mount と cgroup の書き込みに権限が必要。
+
+## 落ちたとき
+
+原因がこの skill の記述のずれなら、ここを直して1回だけ再実行する。コードの問題ならコードを直す。
+走らせられなかったときは blocked と言い、緑とは言わない。

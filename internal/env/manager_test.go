@@ -1,0 +1,157 @@
+package env_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/LiCHT-77/asterism/internal/env"
+	"github.com/LiCHT-77/asterism/internal/layerfs"
+	"github.com/LiCHT-77/asterism/internal/runner"
+)
+
+// The real runner needs Linux and crun, which scripts/test-linux.sh covers end
+// to end. These tests pin the manager's own behaviour, so they record what the
+// runner was handed instead of running anything.
+type recordingRunner struct {
+	spec runner.Spec
+	cmd  runner.Command
+}
+
+func (*recordingRunner) Name() string { return "recording" }
+
+func (*recordingRunner) Isolated() bool { return false }
+
+func (r *recordingRunner) Run(_ context.Context, spec runner.Spec, cmd runner.Command) (runner.Result, error) {
+	r.spec = spec
+	r.cmd = cmd
+	return runner.Result{ExitCode: 0, Stdout: "ok\n"}, nil
+}
+
+func newManager(t *testing.T) (*env.Manager, *recordingRunner, string) {
+	t.Helper()
+	root := t.TempDir()
+	image := filepath.Join(root, "images", "base")
+	if err := os.MkdirAll(filepath.Join(image, "workspace"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(image, "workspace", "README"), []byte("from image\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := &recordingRunner{}
+	m, err := env.NewManager(root, layerfs.Copy{}, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, run, root
+}
+
+func TestCreateSeedsImageAndIsolatesWrites(t *testing.T) {
+	m, _, _ := newManager(t)
+	a, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.ReadFile(a.ID, "/workspace/README"); err != nil || string(got) != "from image\n" {
+		t.Fatalf("read seeded file: %q %v", got, err)
+	}
+	if err := m.WriteFile(a.ID, "/workspace/only-a.txt", []byte("a\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ReadFile(b.ID, "/workspace/only-a.txt"); !errors.Is(err, env.ErrNotFound) {
+		t.Fatalf("environment b sees a's write: %v", err)
+	}
+}
+
+func TestExecHandsTheEnvironmentRootAndLimitsToTheRunner(t *testing.T) {
+	m, run, root := newManager(t)
+	limits := runner.Limits{MemoryBytes: 1 << 30, CPUWeight: 100, MaxPIDs: 128}
+	e, err := m.Create("base", limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.Exec(context.Background(), e.ID, runner.Command{Argv: []string{"pwd"}, Cwd: "/workspace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "ok\n" {
+		t.Fatalf("result not returned: %+v", res)
+	}
+	if want := filepath.Join(root, "environments", e.ID, "upper"); run.spec.Root != want {
+		t.Fatalf("root = %q, want %q", run.spec.Root, want)
+	}
+	if run.spec.ID != e.ID || run.spec.Limits != limits {
+		t.Fatalf("spec = %+v, want id=%s limits=%+v", run.spec, e.ID, limits)
+	}
+	if run.cmd.Cwd != "/workspace" || run.cmd.Env["HOME"] != "/root" {
+		t.Fatalf("command = %+v", run.cmd)
+	}
+}
+
+func TestSnapshotForksTheWritableLayer(t *testing.T) {
+	m, _, _ := newManager(t)
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.WriteFile(e.ID, "/workspace/tool.txt", []byte("installed\n")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.Capture(e.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := m.Clone(snap.ID, runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.ReadFile(fork.ID, "/workspace/tool.txt"); err != nil || string(got) != "installed\n" {
+		t.Fatalf("clone lost snapshot state: %q %v", got, err)
+	}
+	if err := m.WriteFile(fork.ID, "/workspace/after-fork.txt", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ReadFile(e.ID, "/workspace/after-fork.txt"); !errors.Is(err, env.ErrNotFound) {
+		t.Fatalf("fork write leaked to parent: %v", err)
+	}
+	if fork.Parent != snap.ID {
+		t.Fatalf("fork parent = %q, want %q", fork.Parent, snap.ID)
+	}
+}
+
+func TestFilePathsCannotEscape(t *testing.T) {
+	m, _, _ := newManager(t)
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ReadFile(e.ID, "/../../../etc/hosts"); !errors.Is(err, env.ErrNotFound) {
+		t.Fatalf("path escape not confined: %v", err)
+	}
+	if _, err := m.Get("../../etc"); !errors.Is(err, env.ErrInvalid) {
+		t.Fatalf("id traversal accepted: %v", err)
+	}
+}
+
+func TestDestroyRemovesState(t *testing.T) {
+	m, _, root := newManager(t)
+	e, err := m.Create("base", runner.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Destroy(e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "environments", e.ID)); !os.IsNotExist(err) {
+		t.Fatalf("environment directory survived destroy: %v", err)
+	}
+	if _, err := m.Get(e.ID); !errors.Is(err, env.ErrNotFound) {
+		t.Fatalf("destroyed environment still readable: %v", err)
+	}
+}
