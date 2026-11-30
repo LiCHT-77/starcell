@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/LiCHT-77/starcell/internal/network"
 )
 
 // Limits is the resource budget the runner enforces on one command.
@@ -75,13 +77,14 @@ var ErrUnsupported = errors.New("runner: backend unsupported on this platform")
 
 // Open starts a backend on stateDir, which holds the state of the commands it
 // runs. The directory has to outlive the daemon: it is what a restart reads to
-// find the containers a previous one left behind.
-func Open(name, stateDir string) (Runner, error) {
+// find the containers a previous one left behind. net decides what those
+// commands reach.
+func Open(name, stateDir string, net network.Network) (Runner, error) {
 	switch name {
 	case "", "auto":
-		return defaultRunner(stateDir)
+		return defaultRunner(stateDir, net)
 	case "crun":
-		return openCrun(stateDir)
+		return openCrun(stateDir, net)
 	}
 	return nil, fmt.Errorf("runner: unknown backend %q", name)
 }

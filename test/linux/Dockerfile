@@ -6,6 +6,6 @@ ENV PATH=/usr/local/go/bin:$PATH \
     GOPATH=/tmp/go \
     GOCACHE=/tmp/go-build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends crun busybox-static \
+    && apt-get install -y --no-install-recommends crun busybox-static iproute2 iptables \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

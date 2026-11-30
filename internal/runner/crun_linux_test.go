@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LiCHT-77/starcell/internal/network"
 	"github.com/LiCHT-77/starcell/internal/runner"
 )
 
@@ -42,12 +43,12 @@ func rootfs(t *testing.T) string {
 
 func crun(t *testing.T) *runner.Crun {
 	t.Helper()
-	return crunOn(t, filepath.Join(t.TempDir(), "run"))
+	return crunOn(t, filepath.Join(t.TempDir(), "run"), network.Host{})
 }
 
-func crunOn(t *testing.T, stateDir string) *runner.Crun {
+func crunOn(t *testing.T, stateDir string, nw network.Network) *runner.Crun {
 	t.Helper()
-	run, err := runner.Open("crun", stateDir)
+	run, err := runner.Open("crun", stateDir, nw)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -59,7 +60,7 @@ func crunOn(t *testing.T, stateDir string) *runner.Crun {
 // out the same environments again.
 func TestARestartReclaimsWhatTheLastDaemonLeft(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "run")
-	run := crunOn(t, state)
+	run := crunOn(t, state, network.Host{})
 	left := make(chan error, 1)
 	go func() {
 		_, err := run.Run(context.Background(), runner.Spec{
@@ -81,7 +82,7 @@ func TestARestartReclaimsWhatTheLastDaemonLeft(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	crunOn(t, state)
+	crunOn(t, state, network.Host{})
 
 	select {
 	case <-left:

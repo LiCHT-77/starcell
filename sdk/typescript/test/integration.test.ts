@@ -66,8 +66,8 @@ test("info reports the active backends and what they enforce", async () => {
     layerfs: "overlay",
     runner: "crun",
     isolation: {
-      namespaces: ["pid", "ipc", "uts", "mount", "cgroup"],
-      network: "host",
+      namespaces: ["pid", "ipc", "uts", "mount", "cgroup", "network"],
+      network: "nat",
       seccomp: "denylist",
       userNamespace: false,
     },

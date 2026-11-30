@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LiCHT-77/starcell/internal/network"
 )
 
 const (
@@ -22,9 +24,11 @@ const (
 	killGrace      = 5 * time.Second
 )
 
-func defaultRunner(stateDir string) (Runner, error) { return openCrun(stateDir) }
+func defaultRunner(stateDir string, net network.Network) (Runner, error) {
+	return openCrun(stateDir, net)
+}
 
-func openCrun(stateDir string) (Runner, error) {
+func openCrun(stateDir string, net network.Network) (Runner, error) {
 	bin, err := exec.LookPath("crun")
 	if err != nil {
 		return nil, fmt.Errorf("runner: crun not found in PATH: %w", err)
@@ -32,21 +36,26 @@ func openCrun(stateDir string) (Runner, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &Crun{Binary: bin, StateDir: stateDir}
+	c := &Crun{Binary: bin, StateDir: stateDir, Network: net}
 	return c, c.reclaim()
 }
 
 type Crun struct {
 	Binary   string
 	StateDir string
+	Network  network.Network
 }
 
 func (*Crun) Name() string { return "crun" }
 
-func (*Crun) Isolation() Isolation {
+func (c *Crun) Isolation() Isolation {
+	namespaces := []string{"pid", "ipc", "uts", "mount", "cgroup"}
+	if c.Network.Name() != "host" {
+		namespaces = append(namespaces, "network")
+	}
 	return Isolation{
-		Namespaces:    []string{"pid", "ipc", "uts", "mount", "cgroup"},
-		Network:       "host",
+		Namespaces:    namespaces,
+		Network:       c.Network.Name(),
 		Seccomp:       "denylist",
 		UserNamespace: false,
 	}
@@ -62,7 +71,12 @@ func (c *Crun) Run(ctx context.Context, spec Spec, cmd Command) (Result, error) 
 	}
 	defer os.RemoveAll(bundle)
 	id := spec.ID + "-" + randomHex(4)
-	config, err := json.Marshal(c.ociConfig(spec, cmd, id))
+	netns, detach, err := c.Network.Attach(id)
+	if err != nil {
+		return Result{}, err
+	}
+	defer detach()
+	config, err := json.Marshal(c.ociConfig(spec, cmd, id, netns))
 	if err != nil {
 		return Result{}, err
 	}
@@ -147,9 +161,12 @@ func (c *Crun) crun(args ...string) error {
 	return nil
 }
 
-func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
+func (c *Crun) ociConfig(spec Spec, cmd Command, id, netns string) map[string]any {
 	namespaces := []map[string]any{
 		{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "cgroup"},
+	}
+	if netns != "" {
+		namespaces = append(namespaces, map[string]any{"type": "network", "path": netns})
 	}
 	linux := map[string]any{
 		"namespaces": namespaces,
@@ -171,6 +188,31 @@ func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
 	if cwd == "" {
 		cwd = "/"
 	}
+	mounts := []map[string]any{
+		{"destination": "/proc", "type": "proc", "source": "proc"},
+		{"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+			"options": []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
+		{"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+			"options": []string{"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"}},
+		{"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+			"options": []string{"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}},
+		{"destination": "/sys", "type": "sysfs", "source": "sysfs",
+			"options": []string{"nosuid", "noexec", "nodev", "ro"}},
+		// Read-only, so a build tool can size itself to the limits it runs under
+		// without being able to change them.
+		{"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+			"options": []string{"nosuid", "noexec", "nodev", "relatime", "ro"}},
+		{"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+			"options": []string{"nosuid", "nodev", "mode=1777"}},
+	}
+	// Bound rather than written into the environment, so the resolver of the
+	// network it happens to be attached to does not end up in its snapshots.
+	if resolv := c.Network.ResolvConf(); resolv != "" {
+		mounts = append(mounts, map[string]any{
+			"destination": "/etc/resolv.conf", "type": "bind", "source": resolv,
+			"options": []string{"bind", "ro"},
+		})
+	}
 	return map[string]any{
 		"ociVersion": "1.0.2",
 		"hostname":   spec.ID,
@@ -184,24 +226,8 @@ func (c *Crun) ociConfig(spec Spec, cmd Command, id string) map[string]any {
 			"noNewPrivileges": true,
 			"capabilities":    capabilities(),
 		},
-		"mounts": []map[string]any{
-			{"destination": "/proc", "type": "proc", "source": "proc"},
-			{"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
-				"options": []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
-			{"destination": "/dev/pts", "type": "devpts", "source": "devpts",
-				"options": []string{"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"}},
-			{"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
-				"options": []string{"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}},
-			{"destination": "/sys", "type": "sysfs", "source": "sysfs",
-				"options": []string{"nosuid", "noexec", "nodev", "ro"}},
-			// Read-only, so a build tool can size itself to the limits it runs under
-			// without being able to change them.
-			{"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
-				"options": []string{"nosuid", "noexec", "nodev", "relatime", "ro"}},
-			{"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
-				"options": []string{"nosuid", "nodev", "mode=1777"}},
-		},
-		"linux": linux,
+		"mounts": mounts,
+		"linux":  linux,
 	}
 }
 

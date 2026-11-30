@@ -2,6 +2,8 @@
 
 package runner
 
-func defaultRunner(string) (Runner, error) { return nil, ErrUnsupported }
+import "github.com/LiCHT-77/starcell/internal/network"
 
-func openCrun(string) (Runner, error) { return nil, ErrUnsupported }
+func defaultRunner(string, network.Network) (Runner, error) { return nil, ErrUnsupported }
+
+func openCrun(string, network.Network) (Runner, error) { return nil, ErrUnsupported }
