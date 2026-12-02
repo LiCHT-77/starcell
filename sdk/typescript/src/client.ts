@@ -1,5 +1,9 @@
 import http from "node:http";
 
+// Uint8Array, not Buffer: the published types stay usable without @types/node.
+const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
+const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
+
 export type Limits = {
   memoryBytes?: number;
   cpuShares?: number;
@@ -74,13 +78,13 @@ export class StarcellError extends Error {
   }
 }
 
-type RawResponse = { status: number; body: Buffer };
+type RawResponse = { status: number; body: Uint8Array };
 
 function send(
   socketPath: string,
   method: string,
   path: string,
-  body?: Buffer,
+  body?: Uint8Array,
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -106,11 +110,11 @@ export class StarcellClient {
     this.socketPath = options.socketPath;
   }
 
-  async raw(method: string, path: string, body?: Buffer): Promise<Buffer> {
+  async raw(method: string, path: string, body?: Uint8Array): Promise<Uint8Array> {
     const res = await send(this.socketPath, method, path, body);
     if (res.status >= 400) {
       let code = "unknown";
-      let message = res.body.toString();
+      let message = decode(res.body);
       try {
         const parsed = JSON.parse(message) as { error?: { code: string; message: string } };
         if (parsed.error) {
@@ -124,9 +128,9 @@ export class StarcellClient {
   }
 
   async json<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const payload = body === undefined ? undefined : encode(JSON.stringify(body));
     const out = await this.raw(method, path, payload);
-    return out.length === 0 ? (undefined as T) : (JSON.parse(out.toString()) as T);
+    return out.length === 0 ? (undefined as T) : (JSON.parse(decode(out)) as T);
   }
 
   info(): Promise<RuntimeInfo> {
@@ -202,11 +206,10 @@ export class Environment {
 
   readonly files = {
     read: async (path: string): Promise<string> => {
-      const out = await this.client.raw("GET", this.filesURL(path));
-      return out.toString();
+      return decode(await this.client.raw("GET", this.filesURL(path)));
     },
     write: async (path: string, data: string): Promise<void> => {
-      await this.client.raw("PUT", this.filesURL(path), Buffer.from(data));
+      await this.client.raw("PUT", this.filesURL(path), encode(data));
     },
     remove: async (path: string): Promise<void> => {
       await this.client.raw("DELETE", this.filesURL(path));

@@ -80,6 +80,29 @@ Environment Runtime (Go)          cmd/starcelld
 
 同時実行の判定は数だけでなくメモリでも行う。コマンドは自分の `memoryBytes` を `-memory-budget` から予約してから起動し、足りなければ自分の期限まで待つ。既定の予算は daemon 自身の cgroup の上限（Nomad なら allocation のメモリ）で、なければマシンの総メモリ。`-max-commands` だけでは 128 コマンド × 2 GiB を許してしまい、allocation の OOM で starcelld ごと死ぬ。
 
+## 入れる
+
+サーバー（`starcelld`）は Linux 専用で、`crun` と、`network=nat` なら `ip` と `iptables` を PATH に要求する。コンテナイメージはそれらを同梱している。
+
+```sh
+# コンテナで動かす。crun の mount と cgroup の書き込みに特権が必要
+docker run -d --privileged \
+  -v starcell-state:/var/lib/starcell -v /run/starcell:/run/starcell \
+  ghcr.io/licht-77/starcelld:latest -root /var/lib/starcell -socket /run/starcell/starcelld.sock
+
+# ホストに置く。リリースの tar.gz（linux amd64 / arm64）か、Go から
+go install github.com/LiCHT-77/starcell/cmd/starcelld@latest
+sudo starcelld -root /var/lib/starcell -socket /run/starcell/starcelld.sock
+```
+
+クライアントは npm パッケージ。依存は無く、Node 20 以降で動く。
+
+```sh
+npm install @starcell/environment
+```
+
+`v*` タグを押すと、リリースの添付物、`ghcr.io/licht-77/starcelld`、npm の公開が `.github/workflows/release.yml` で揃う。npm は Trusted Publishing（OIDC）で公開するので、トークンは持たない。npmjs.com 側でこのリポジトリと `release.yml` を trusted publisher に登録しておくこと。
+
 ## 使う
 
 image は rootfs のディレクトリ。環境は自分の `/bin/sh` を使うので、シェルと必要なライブラリが入っていること。OCI イメージから作る例:
@@ -87,11 +110,6 @@ image は rootfs のディレクトリ。環境は自分の `/bin/sh` を使う�
 ```sh
 mkdir -p /var/lib/starcell/images/ubuntu-dev
 docker export "$(docker create ubuntu:24.04)" | tar -x -C /var/lib/starcell/images/ubuntu-dev
-```
-
-```sh
-go build -o bin/starcelld ./cmd/starcelld
-sudo bin/starcelld -root /var/lib/starcell -socket /run/starcell/starcelld.sock
 ```
 
 ```ts
@@ -131,6 +149,8 @@ await env.destroy();
 go test ./...            # Manager とパス解決。overlay と crun を使うテストは Linux でだけ走る
 ./scripts/test-linux.sh  # Docker 内で overlay + crun の実物に対して通す
 ./scripts/check-tla.sh   # spec/tla の不変条件を TLC で検査する
+docker build .           # 配布するサーバーイメージ
+(cd sdk/typescript && npm ci && npm run build)  # 配布する npm パッケージ
 ```
 
 `spec/tla/Starcell.tla` は Manager の並行実行（環境ごとのガード、マウントの参照カウント、`env.json` と `snapshot.json` の参照関係）の TLA+ 仕様で、cfg 1 つが不変条件 1 つに対応する。ホストに java が無ければ `scripts/check-tla.sh` は TLC を Docker で走らせる。`tla2tools.jar` は同梱していないので、初回は script が出すコマンドで取得する。
@@ -149,4 +169,4 @@ go test ./...            # Manager とパス解決。overlay と crun を使う�
 
 network namespace は 1 コマンドあたりのコストを乗せる。`/bin/echo` の往復を 10 回平均で測ると `network=host` の 6.9ms に対して `network=nat` が 16.3ms（Docker Desktop / arm64）。
 
-`overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64（cgroups v1）で実測した。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内で子 cgroup を作る場合は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
+`overlay` と `crun` は Docker Desktop の Linux 5.15 / arm64（cgroups v2）で実測した。starcelld は自分の cgroup から子を委譲するので、特権コンテナの中に入れた構成も実測済み。root 不要で動かす場合（user namespace の UID/GID マッピング）と、Nomad のタスク内は未検証。ホストカーネルを共有するので、敵対的なコードに対する隔離強度は microVM と同等にはならない。
