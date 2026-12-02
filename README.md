@@ -101,7 +101,7 @@ sudo starcelld -root /var/lib/starcell -socket /run/starcell/starcelld.sock
 npm install @starcell/environment
 ```
 
-`v*` タグを押すと、リリースの添付物、`ghcr.io/licht-77/starcelld`、npm の公開が `.github/workflows/release.yml` で揃う。npm の公開には `NPM_TOKEN` が必要。
+`v*` タグを押すと、リリースの添付物、`ghcr.io/licht-77/starcelld`、npm の公開が `.github/workflows/release.yml` で揃う。npm は Trusted Publishing（OIDC）で公開するので、トークンは持たない。npmjs.com 側でこのリポジトリと `release.yml` を trusted publisher に登録しておくこと。
 
 ## 使う
 
