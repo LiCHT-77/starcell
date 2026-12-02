@@ -25,7 +25,7 @@ description: "starcell の緑の定義。変更を検証済みと言う前と、
 
 overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` から受け取り、未設定なら skip する。`scripts/test-linux.sh` がボリュームのパスを渡す。他の経路で `go test ./...` を叩くとそのテストは黙って skip されるので、skip 数も読む。
 
-`network=nat` のテストも同じ `STARCELL_TEST_ROOT` で分ける。このバックエンドは走ったホストのブリッジと iptables と sysctl を書き換えるので、捨てられるコンテナの中でしか走らせない。
+`network=nat` のテストも同じ `STARCELL_TEST_ROOT` で分ける。このバックエンドは走ったホストのブリッジと iptables と sysctl を書き換えるので、捨てられるコンテナの中でしか走らせない。そのホスト状態は 1 つしかないため、`scripts/test-linux.sh` の `go test` は `-p 1` で走る。外すと `internal/network` と `internal/runner` が同時に nat バックエンドを開き、後から開いた方が相手の netns を回収して落ちる（6 回中 4 回で実測）。
 
 `gofmt -l` は整形されていないファイルを並べても exit 0 を返すので、`test -z` で包む。包まない形は判定にならない。
 
