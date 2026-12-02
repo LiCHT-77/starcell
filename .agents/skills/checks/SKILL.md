@@ -14,8 +14,12 @@ description: "starcell の緑の定義。変更を検証済みと言う前と、
     $ go test ./...
     $ GOOS=linux GOARCH=amd64 go build ./...
     $ ./scripts/test-linux.sh
+    $ docker build -t starcelld:check .
+    $ (cd sdk/typescript && npm ci && npm run build)
 
 実測: vet 0.3s、go test 1.3s（キャッシュ無し）、クロスビルド 0.5s、test-linux.sh 8.1s（イメージキャッシュあり。初回の build は apt と node の取得で数分）。
+
+最後の 2 つは配布物。`Dockerfile` のイメージが `starcelld` の配布形で、`sdk/typescript` の `dist` が npm に公開する形。この 2 つだけはレジストリへのアクセスが必要で、オフラインでは走らない。
 
 `scripts/test-linux.sh` が本物のバックエンド（overlay + crun）を通す唯一の経路。privileged な Linux コンテナの中で `go vet`、`go test`、SDK の統合テストを走らせる。ホストの `go test ./...` は build tag と skip で overlay と crun のテストが外れるので、これを欠かすとそこを一切検証しないまま通る。
 
@@ -37,7 +41,7 @@ overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` �
 
       $ docker info --format '{{.ServerVersion}}'
 
-- コンテナの中の Node、crun、`ip`、`iptables` はイメージが持つので、ホストには何も入れない。npm install も不要（`sdk/typescript` は依存を持たない）。
+- コンテナの中の Node、crun、`ip`、`iptables` はイメージが持つので、ホストには何も入れない。`sdk/typescript` の依存は TypeScript とその型定義だけで、実行時依存はないので `test-linux.sh` は npm install を要求しない。
 - 状態をボリュームに置くのは、overlay の upperdir がコンテナの overlay2 上や tmpfs 上では使えないため。
 
 ## スコープ
@@ -47,7 +51,7 @@ overlay を使うテストは upperdir を置く場所を `STARCELL_TEST_ROOT` �
 ## 避ける経路
 
 - ホストで `cd sdk/typescript && node --test test/*.test.ts` を直接叩かない。macOS には crun と busybox が無く、`starcelld` も起動しない。`scripts/test-linux.sh` 経由だけ。
-- TypeScript の型検査は入れていない。`tsc` を入れるには npm install が必要で、オフラインでは走らない。型はエディタと統合テストの実行時エラーまでしか見ていない。
+- `scripts/test-linux.sh` の中で TypeScript の型検査は走らない。型は `npm run build`（オンライン）と統合テストの実行時エラーが見ている。
 - `--privileged` を外した構成は検証していない。overlay の mount と cgroup の書き込みに権限が必要。
 
 ## 落ちたとき
