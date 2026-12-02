@@ -36,14 +36,19 @@ func openCrun(stateDir string, net network.Network) (Runner, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &Crun{Binary: bin, StateDir: stateDir, Network: net}
+	parent, err := cgroupParent()
+	if err != nil {
+		return nil, err
+	}
+	c := &Crun{Binary: bin, StateDir: stateDir, Network: net, CgroupParent: parent}
 	return c, c.reclaim()
 }
 
 type Crun struct {
-	Binary   string
-	StateDir string
-	Network  network.Network
+	Binary       string
+	StateDir     string
+	Network      network.Network
+	CgroupParent string
 }
 
 func (*Crun) Name() string { return "crun" }
@@ -173,7 +178,7 @@ func (c *Crun) ociConfig(spec Spec, cmd Command, id, netns string) map[string]an
 		// Under the environment, so the commands of one environment are grouped,
 		// but one per command: crun signals and deletes a whole cgroup, which on a
 		// shared one reaches the other commands of the same environment.
-		"cgroupsPath": "starcell/" + spec.ID + "/" + id,
+		"cgroupsPath": filepath.Join(c.CgroupParent, "starcell", spec.ID, id),
 		"resources":   resources(spec.Limits),
 		"seccomp":     seccomp(),
 		"maskedPaths": []string{
