@@ -11,6 +11,9 @@ exec docker run --rm --privileged \
   -e STARCELL_TEST_ROOT=/var/lib/starcell \
   starcell-test sh -ec '
     rm -rf /var/lib/starcell/*
+    # The checkout belongs to another uid on a CI runner, and go build stamps the
+    # binary it makes for the integration tests with the VCS state.
+    git config --global --add safe.directory /src
     go vet ./...
     go test ./...
     cd sdk/typescript && node --test test/*.test.ts
