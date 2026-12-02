@@ -40,14 +40,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      # A repository name has to be lowercase, and the owner is written as the
+      # account was created.
+      - id: image
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "repository=ghcr.io/$owner/starcelld" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/starcelld:${{ github.ref_name }}
-            ghcr.io/${{ github.repository_owner }}/starcelld:latest
+            ${{ steps.image.outputs.repository }}:${{ github.ref_name }}
+            ${{ steps.image.outputs.repository }}:latest
 
   npm:
     runs-on: ubuntu-latest
