@@ -64,4 +64,9 @@ jobs:
       - run: npm ci
       # Trusted publishing: the id-token permission authenticates the publish,
       # so there is no token to hold. Provenance comes with it.
-      - run: npm publish
+      - run: |
+          if npm view "$(node -p 'const p=require("./package.json");p.name+"@"+p.version')" version; then
+            echo "already on the registry"
+          else
+            npm publish
+          fi
