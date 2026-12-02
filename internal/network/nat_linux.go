@@ -131,16 +131,6 @@ func (n *NAT) allocate() (int, error) {
 }
 
 func (n *NAT) setup() error {
-	// The first `ip netns add` is also what turns /run/netns into a mount, and a
-	// namespace added while that happens ends up under the mount instead of in
-	// it: the attach reports success and nothing can open the namespace after.
-	// Getting it over with here leaves no attach racing against it.
-	if err := run("ip", "netns", "add", nsPrefix+"probe"); err != nil {
-		return err
-	}
-	if err := run("ip", "netns", "del", nsPrefix+"probe"); err != nil {
-		return err
-	}
 	if err := sysctl("net/ipv4/ip_forward", "1"); err != nil {
 		return err
 	}
