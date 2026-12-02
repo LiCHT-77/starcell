@@ -2,17 +2,42 @@
   "name": "@starcell/environment",
   "version": "0.1.0",
   "description": "Client for the starcell environment runtime: agent harnesses run here, commands run in the environment.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LiCHT-77/starcell.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/LiCHT-77/starcell#readme",
+  "keywords": [
+    "starcell",
+    "agent",
+    "sandbox",
+    "environment"
+  ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
   "files": [
-    "src"
+    "dist"
   ],
   "engines": {
-    "node": ">=22.6"
+    "node": ">=20"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
     "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

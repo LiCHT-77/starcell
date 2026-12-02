@@ -1,5 +1,6 @@
 /bin/
 .pi/
 node_modules/
+/sdk/typescript/dist/
 /spec/tla/tla2tools.jar
 /spec/tla/states/
